@@ -1,4 +1,4 @@
-import { writable, derived } from "svelte/store";
+import { writable, derived, get } from "svelte/store";
 import type {
   Model,
   ActivityPage,
@@ -16,6 +16,7 @@ import type {
   HardwareSnapshot,
   TailcatStatus,
   SelectorConfig,
+  PeerStatus,
 } from "../lib/types";
 import { appendActivityFilters, type ActivityFilters } from "../lib/activityFilters";
 import { apiUrl } from "../lib/apiPath";
@@ -30,6 +31,14 @@ export const activeProfile = writable<string | null>(null);
 // Full selector configs for the Selectors tab. Unlike selectorModels, this
 // includes unlisted selectors and carries every setting the router uses.
 export const selectorConfigs = writable<SelectorConfig[]>([]);
+/**
+ * Profile the UI is switching to (null when clearing it), or undefined when
+ * no switch is in flight. Every profile control disables while it is set, so
+ * two switches never race and the earlier one lands last.
+ */
+export const pendingProfileSwitch = writable<string | null | undefined>(undefined);
+/** True while inference is paused: the server rejects requests for local models. */
+export const inferencePaused = writable<boolean>(false);
 
 // Model records used by Playground come from the OpenAI-compatible listing.
 export const profileModels = derived(
@@ -63,6 +72,9 @@ export const versionInfo = writable<VersionInfo>({
 let apiEventSource: EventSource | null = null;
 let apiEventsGeneration = 0;
 let profileRevision = 0;
+// Bumped by every pause/resume request and pauseChanged event, so an HTTP
+// response that arrives after newer state cannot overwrite it.
+let pauseRevision = 0;
 let playgroundModelsRequest = 0;
 let playgroundModelsFetch: Promise<Model[]> | null = null;
 let playgroundModelsRefreshQueued = false;
@@ -87,6 +99,8 @@ export function enableAPIEvents(enabled: boolean): void {
     profiles.set([]);
     activeProfile.set(null);
     profileRevision++;
+    pauseRevision++;
+    inferencePaused.set(false);
     return;
   }
 
@@ -113,6 +127,8 @@ export function enableAPIEvents(enabled: boolean): void {
       profiles.set([]);
       activeProfile.set(null);
       profileRevision++;
+      pauseRevision++;
+      inferencePaused.set(false);
       retryCount = 0;
       connectionState.set("connected");
       void fetchProfiles().catch((error) => console.error(error));
@@ -207,6 +223,13 @@ export function handleAPIEventMessage(data: string): void {
       activeProfile.set(state.active);
       break;
     }
+
+    case "pauseChanged": {
+      const state = JSON.parse(message.data) as { paused: boolean };
+      pauseRevision++;
+      inferencePaused.set(state.paused);
+      break;
+    }
   }
 }
 
@@ -223,17 +246,25 @@ export async function fetchProfiles(): Promise<ProfileState> {
 }
 
 export async function setActiveProfile(name: string | null): Promise<void> {
-  const revision = profileRevision;
-  const response = await fetch(apiUrl("/api/profiles/active"), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json", ...csrfHeaders },
-    body: JSON.stringify({ name }),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to switch profile: ${response.status}`);
+  if (get(pendingProfileSwitch) !== undefined) {
+    throw new Error("A profile switch is already in progress");
   }
-  const state = await response.json() as Pick<ProfileState, "active">;
-  if (profileRevision === revision) activeProfile.set(state.active);
+  pendingProfileSwitch.set(name);
+  try {
+    const revision = profileRevision;
+    const response = await fetch(apiUrl("/api/profiles/active"), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", ...csrfHeaders },
+      body: JSON.stringify({ name }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to switch profile: ${response.status}`);
+    }
+    const state = await response.json() as Pick<ProfileState, "active">;
+    if (profileRevision === revision) activeProfile.set(state.active);
+  } finally {
+    pendingProfileSwitch.set(undefined);
+  }
 }
 
 // Fetch version info when connected
@@ -271,6 +302,7 @@ interface ModelListRecord {
       strategy?: string;
       targets?: string[];
       spillover?: number;
+      no_evict?: boolean;
     };
   };
 }
@@ -321,6 +353,7 @@ async function loadPlaygroundModels(request: number): Promise<Model[]> {
           strategy: metadata?.strategy,
           targets: metadata?.targets ?? [],
           spillover: metadata?.spillover,
+          noEvict: metadata?.no_evict,
         };
       });
     newModels.sort((a, b) => {
@@ -403,6 +436,36 @@ export async function fetchTailcatStatus(): Promise<TailcatStatus> {
   return status;
 }
 
+export async function fetchPeers(): Promise<PeerStatus[]> {
+  const response = await fetch(apiUrl("/api/peers"));
+  if (!response.ok) {
+    throw new Error(`Failed to fetch peers: ${response.status}`);
+  }
+  return await response.json() as PeerStatus[];
+}
+
+/**
+ * Fetches a peer's model catalog now. A no-op for peers without model rules.
+ * The model list updates through the events stream when it changes.
+ */
+export async function refreshPeer(peerID: string): Promise<PeerStatus> {
+  const response = await fetch(apiUrl(`/api/peers/${encodeURIComponent(peerID)}/refresh`), {
+    method: "POST",
+  });
+  if (!response.ok) {
+    // Errors come as {"error":{"message":...}}; fall back to the raw text.
+    const text = (await response.text()).trim();
+    let message = text;
+    try {
+      message = (JSON.parse(text) as { error?: { message?: string } }).error?.message ?? text;
+    } catch {
+      // not JSON
+    }
+    throw new Error(message || `Failed to refresh peer: ${response.status}`);
+  }
+  return await response.json() as PeerStatus;
+}
+
 export async function getActivityStats(model?: string): Promise<ActivityStatsData> {
   const query = new URLSearchParams();
   if (model) query.set("model", model);
@@ -428,6 +491,28 @@ export async function unloadAllModels(): Promise<void> {
     console.error("Failed to unload models:", error);
     throw error;
   }
+}
+
+/** Pauses inference and unloads every local model. */
+export async function pauseInference(): Promise<void> {
+  await setInferencePaused(true);
+}
+
+export async function resumeInference(): Promise<void> {
+  await setInferencePaused(false);
+}
+
+async function setInferencePaused(paused: boolean): Promise<void> {
+  const action = paused ? "pause" : "resume";
+  const revision = ++pauseRevision;
+  const response = await fetch(apiUrl(`/api/models/${action}`), { method: "POST" });
+  if (!response.ok) {
+    throw new Error(`Failed to ${action} inference: ${response.status}`);
+  }
+  const state = await response.json() as { paused: boolean };
+  // A pause blocks until every model stops, so a resume can be sent and
+  // answered, and its event delivered, before the pause returns.
+  if (pauseRevision === revision) inferencePaused.set(state.paused);
 }
 
 export async function unloadSingleModel(model: string): Promise<void> {
@@ -498,9 +583,9 @@ export async function loadModel(model: string, signal?: AbortSignal): Promise<vo
   }
 }
 
-export async function getCapture(id: number): Promise<ReqRespCapture | null> {
+export async function getCapture(captureId: string): Promise<ReqRespCapture | null> {
   try {
-    const response = await fetch(apiUrl(`/api/captures/${id}`));
+    const response = await fetch(apiUrl(`/api/captures/${encodeURIComponent(captureId)}`));
     if (response.status === 404) {
       return null;
     }
@@ -528,11 +613,13 @@ export async function checkPerformanceEnabled(): Promise<void> {
   }
 }
 
-export async function fetchPerformance(after?: string): Promise<PerformanceResponse | null> {
+/** Fetches performance history; after (unix ms) returns only newer readings. */
+export async function fetchPerformance(after?: number): Promise<PerformanceResponse | null> {
   try {
-    const url = after ? `/api/performance?after=${encodeURIComponent(after)}` : "/api/performance";
+    const url = after ? `/api/performance?after=${after}` : "/api/performance";
     const response = await fetch(apiUrl(url));
-    if (!response.ok) {
+    // 503 with {"enabled": false} means performance monitoring is off
+    if (!response.ok && response.status !== 503) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
     return await response.json();

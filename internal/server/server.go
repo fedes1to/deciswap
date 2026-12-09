@@ -12,11 +12,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/capcompat"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/mcptools"
@@ -35,9 +38,14 @@ type Server struct {
 	cfg   config.Config
 	admin AdminDeps
 
+	// authHooks is the auth chain built from cfg.EffectiveAuth(). New builds
+	// it before anything else so a hook that fails to build leaves no side
+	// effects behind.
+	authHooks []auth.Hook
+
 	logs *logmon.Group
 
-	perf     *perf.Monitor
+	perf     perfSource
 	inflight *inflightTracker
 	metrics  *metricsMonitor
 	store    store.Store
@@ -57,9 +65,10 @@ type Server struct {
 	// discovery; Service methods are nil-receiver safe.
 	capcompat *capcompat.Service
 
-	// capcompatCancel unsubscribes the process-state listener that drives
-	// discovery. The event dispatcher is process-wide, so a hot config reload
-	// would otherwise leave the retired Server probing alongside the new one.
+	// capcompatCancel unsubscribes the listener that stores what processes
+	// detect about their upstream. The event dispatcher is process-wide, so a
+	// hot config reload would otherwise leave the retired Server storing
+	// alongside the new one.
 	capcompatCancel context.CancelFunc
 
 	// tools is the MCP tool surface served at /api/mcp. Providers are
@@ -71,8 +80,12 @@ type Server struct {
 	profileMu     sync.RWMutex
 	activeProfile string
 
+	// pause rejects requests for local models while inference is paused. It
+	// is shared across the Server instances a hot config reload creates.
+	pause *PauseState
+
 	local router.LocalRouter
-	peer  router.Router
+	peer  router.PeerRouter
 	// decisions caches decision selector routing choices by classification
 	// text. It is bounded and TTL-limited; a hot config reload rebuilds it.
 	decisions *decisionCache
@@ -188,27 +201,63 @@ var modelGetRoutes = []string{
 	"/v1/audio/voices",
 	"/sdapi/v1/loras",
 	"/props",
+
+	// websocket upgrade, OpenAI Realtime API style (?model=..., or the
+	// model named by the first session.update event)
+	"/v1/realtime",
 }
 
-// isMetricsRecordPath reports whether path is one of the model-dispatched
-// endpoints that the metrics middleware records in the activity log.
-func isMetricsRecordPath(path string) bool {
-	for _, p := range modelPostJSONRoutes {
-		if p == path {
-			return true
-		}
-	}
-	for _, p := range modelPostFormRoutes {
-		if p == path {
-			return true
-		}
-	}
-	for _, p := range modelGetRoutes {
-		if p == path {
-			return true
-		}
-	}
-	return false
+// meteredRoutes maps every endpoint the metrics middleware records to the
+// kind of inference it performs. A path is metered if and only if it is
+// listed here, so the table is both the gate and the task label. Listing-only
+// endpoints such as /v1/audio/voices, /props and /sdapi/v1/loras are left out.
+var meteredRoutes = map[string]hint.Task{
+	"/v1/chat/completions": hint.TaskChat,
+	"/v1/responses":        hint.TaskChat,
+	"/v1/completions":      hint.TaskChat,
+	"/v1/messages":         hint.TaskChat,
+	"/completion":          hint.TaskChat,
+	"/infill":              hint.TaskChat,
+
+	"/v1/embeddings": hint.TaskEmbedding,
+
+	"/rerank":       hint.TaskRerank,
+	"/reranking":    hint.TaskRerank,
+	"/v1/rerank":    hint.TaskRerank,
+	"/v1/reranking": hint.TaskRerank,
+
+	"/v1/messages/count_tokens": hint.TaskTokenCount,
+
+	"/v1/images/generations": hint.TaskImageGeneration,
+	"/sdapi/v1/txt2img":      hint.TaskImageGeneration,
+	"/v1/images/edits":       hint.TaskImageEdit,
+	"/sdapi/v1/img2img":      hint.TaskImageEdit,
+
+	"/v1/audio/speech":         hint.TaskSpeech,
+	"/v1/audio/transcriptions": hint.TaskTranscription,
+
+	"/v1/systemone":          hint.TaskDecision,
+	"/audioapi/v1/tasks/run": hint.TaskAudio,
+
+	// a websocket, recorded once per session when it closes
+	"/v1/realtime": hint.TaskRealtime,
+
+	// versionless routes, see issue #728
+	"/v/chat/completions":      hint.TaskChat,
+	"/v/responses":             hint.TaskChat,
+	"/v/completions":           hint.TaskChat,
+	"/v/messages":              hint.TaskChat,
+	"/v/messages/count_tokens": hint.TaskTokenCount,
+	"/v/embeddings":            hint.TaskEmbedding,
+	"/v/rerank":                hint.TaskRerank,
+	"/v/reranking":             hint.TaskRerank,
+}
+
+// meteredTask reports the task for a metered endpoint path, and whether the
+// path is metered at all.
+func meteredTask(path string) (hint.Task, bool) {
+	task, ok := meteredRoutes[path]
+	return task, ok
 }
 
 // BuildInfo carries version metadata surfaced by GET /api/version.
@@ -226,9 +275,15 @@ type BuildInfo struct {
 // leaves the code__* tools out.
 //
 // admin supplies the admin API's auth, config, and reload dependencies.
-func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, admin AdminDeps) (*Server, error) {
+// pause is shared across reloads too, so a reload keeps inference paused; nil
+// starts a fresh, unpaused state.
+func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, admin AdminDeps, pause *PauseState) (*Server, error) {
+	authHooks, err := auth.NewHooks(cfg.EffectiveAuth())
+	if err != nil {
+		return nil, fmt.Errorf("building auth hooks: %w", err)
+	}
+
 	var local router.LocalRouter
-	var err error
 
 	switch cfg.Routing.Router.Use {
 	case "capacity":
@@ -257,11 +312,16 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		return nil, fmt.Errorf("store is required")
 	}
 
+	if pause == nil {
+		pause = NewPauseState()
+	}
+	local.SetStartGate(pause.startGate)
+
 	shutdownCtx, shutdownFn := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:           cfg,
+		authHooks:     authHooks,
 		logs:          logs,
-		perf:          perfMon,
 		inflight:      newInflightTracker(),
 		decisions:     newDecisionCache(decisionCacheSize, decisionCacheTTL),
 		sessions:      newSelectorSessionStore(sessionStoreMax),
@@ -272,14 +332,22 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		hardware:      hardware,
 		reference:     refs,
 		activeProfile: cfg.Hooks.OnStartup.Profile,
+		pause:         pause,
 		local:         local,
 		peer:          peer,
 		admin:         admin,
 		shutdownCtx:   shutdownCtx,
 		shutdownFn:    shutdownFn,
 	}
+	// a nil *perf.Controller must stay a nil interface
+	if perfCtl != nil {
+		s.perf = perfCtl
+	}
 	s.capcompat = capcompat.New(st.Cache(), logs.ProxyLogs)
-	s.capcompatCancel = event.On(s.onProcessStateChange)
+	peer.StartCatalog(st.Cache(), func(peerID string) {
+		event.Emit(swaputil.PeerCatalogChangedEvent{PeerID: peerID})
+	})
+	s.capcompatCancel = event.On(s.onUpstreamDetected)
 
 	// SysProvider is constructed here because this is where perf and hardware
 	// are in scope; wiring those in later is a change to internal/mcptools.
@@ -318,12 +386,50 @@ func (s *Server) localPeerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.route(w, r, data.ModelID)
+}
+
+// route sends r to the local or peer router that serves modelID, if the
+// request was granted grant.Model for it. Every client request for a model
+// reaches a router through here, so this is the one place that check is
+// made; modelID must be final, with aliases, selectors and profiles applied.
+// Startup preload calls the local router directly: it is internal and has no
+// auth.Identity.
+func (s *Server) route(w http.ResponseWriter, r *http.Request, modelID string) {
+	s.routeVia(w, r, modelID, s.serveLocal)
+}
+
+// routePassthrough is route for /upstream, /comfyui and /audiocpp, which
+// reach the local router through serveLocalPassthrough.
+func (s *Server) routePassthrough(w http.ResponseWriter, r *http.Request, modelID string) {
+	s.routeVia(w, r, modelID, s.serveLocalPassthrough)
+}
+
+func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string, serveLocal http.HandlerFunc) {
+	local := s.local.Handles(modelID)
+	peer := !local && s.peer.Handles(modelID)
+
+	// A peer model can be asked for by its short name; check the grant
+	// against the fully qualified name it routes to, so the answer doesn't
+	// depend on which name the client used.
+	granted := modelID
+	if peer {
+		if peerID, peerModel, ok := s.cfg.ResolvePeerModel(modelID); ok {
+			granted = config.PeerModelFQN(peerID, peerModel)
+		}
+	}
+	if !auth.Has(r, grant.Model(granted)) {
+		s.logs.ProxyLogs.Infof("forbidden: %s %s: model %s not granted", r.Method, r.URL.Path, granted)
+		swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: model not allowed: "+granted)
+		return
+	}
+
 	switch {
-	case s.local.Handles(data.ModelID):
-		s.logs.ProxyLogs.Debugf("dispatch: using local process for model: %s", data.ModelID)
-		s.local.ServeHTTP(w, r)
-	case s.peer.Handles(data.ModelID):
-		s.logs.ProxyLogs.Debugf("dispatch: using peer for model: %s", data.ModelID)
+	case local:
+		s.logs.ProxyLogs.Debugf("dispatch: using local process for model: %s", modelID)
+		serveLocal(w, r)
+	case peer:
+		s.logs.ProxyLogs.Debugf("dispatch: using peer for model: %s", granted)
 		s.peer.ServeHTTP(w, r)
 	default:
 		swaputil.SendError(w, r, router.ErrNoRouterFound)
@@ -369,7 +475,8 @@ func stripAudioAPIPrefix(r *http.Request) {
 func (s *Server) routes() {
 
 	inferenceGate := s.accessGate(classInference)
-	modelMWs := []chain.Middleware{inferenceGate, createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())}
+	authMW := CreateAuthMiddleware(s.authHooks, s.logs.ProxyLogs)
+	modelMWs := []chain.Middleware{inferenceGate, authMW, createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())}
 	// globalConcurrencyLimit guards the top of the inference chain; a limit of
 	// 0 (the default) means no limit, so the handler is left out of the chain
 	// entirely rather than wrapping every request in a no-op semaphore.
@@ -386,9 +493,10 @@ func (s *Server) routes() {
 		CreateMetricsMiddleware(s.metrics, s.cfg),
 	)
 	modelChain := chain.New(modelMWs...)
-	// Custom endpoints only need the access gate.
-	apiChain := chain.New(s.accessGate(classOps))
-	listChain := chain.New(s.accessGate(classInferenceList))
+	// Custom endpoints need the access gate and the auth chain, so the
+	// Identity (and its grants) is attached for handlers that read it.
+	apiChain := chain.New(s.accessGate(classOps), authMW)
+	listChain := chain.New(s.accessGate(classInferenceList), authMW)
 
 	mux := http.NewServeMux()
 	dispatch := http.HandlerFunc(s.localPeerHandler)
@@ -400,7 +508,17 @@ func (s *Server) routes() {
 		mux.Handle("POST "+path, modelChain.Then(dispatch))
 	}
 	for _, path := range modelGetRoutes {
-		mux.Handle("GET "+path, modelChain.Then(dispatch))
+		h := modelChain.Then(dispatch)
+		switch path {
+		case "/v1/realtime":
+			// Realtime transcription clients name the model in a
+			// session.update event rather than the URL; see realtime_defer.go.
+			h = deferRealtimeModel(authMW, h)
+		case "/props":
+			// autoload=false must not start the model; see props.go.
+			h = modelChain.ThenFunc(s.handleProps)
+		}
+		mux.Handle("GET "+path, h)
 	}
 
 	// llama-swap API + custom endpoints.
@@ -445,7 +563,7 @@ func (s *Server) routes() {
 
 	// Upstream passthrough. Meter only the model-dispatched endpoints that can
 	// produce token usage/timings.
-	upstreamChain := chain.New(inferenceGate).Append(
+	upstreamChain := chain.New(inferenceGate, authMW).Append(
 		CreateProfileMiddleware(s),
 		CreateUpstreamInflightMiddleware(s.inflight, s.cfg),
 		CreateMetricsMiddleware(s.metrics, s.cfg),
@@ -471,6 +589,8 @@ func (s *Server) routes() {
 	mux.Handle("POST /api/models/unload/{model...}", apiChain.ThenFunc(s.handleAPIUnloadModel))
 	mux.Handle("POST /api/models/force-unload", apiChain.ThenFunc(s.handleAPIForceUnloadAll))
 	mux.Handle("POST /api/models/force-unload/{model...}", apiChain.ThenFunc(s.handleAPIForceUnloadModel))
+	mux.Handle("POST /api/models/pause", apiChain.ThenFunc(s.handleAPIPause))
+	mux.Handle("POST /api/models/resume", apiChain.ThenFunc(s.handleAPIResume))
 	mux.Handle("GET /api/profiles", apiChain.ThenFunc(s.handleAPIProfiles))
 	mux.Handle("POST /api/decision/refresh", apiChain.ThenFunc(s.handleAPIDecisionRefresh))
 	mux.Handle("PUT /api/profiles/active", apiChain.ThenFunc(s.handleAPIActiveProfile))
@@ -483,6 +603,8 @@ func (s *Server) routes() {
 	mux.Handle("GET /api/version", apiChain.ThenFunc(s.handleAPIVersion))
 	mux.Handle("GET /api/hardware", apiChain.ThenFunc(s.handleAPIHardware))
 	mux.Handle("GET /api/tailcat", apiChain.ThenFunc(s.handleAPITailcat))
+	mux.Handle("GET /api/peers", apiChain.ThenFunc(s.handleAPIPeers))
+	mux.Handle("POST /api/peers/{peer}/refresh", apiChain.ThenFunc(s.handleAPIRefreshPeer))
 	mux.Handle("GET /api/captures/{id}", apiChain.ThenFunc(s.handleAPICapture))
 
 	// Stateless MCP server exposing llama-swap's own documentation as tools,
@@ -673,5 +795,14 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	}
 
 	wg.Wait()
+
+	// Stop the capture prune goroutine before the caller closes the store.
+	// A request still finishing can store a capture after this; its prune
+	// request is dropped and the next server's pruner catches up.
+	if s.metrics != nil {
+		if err := s.metrics.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }

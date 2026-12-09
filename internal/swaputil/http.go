@@ -43,6 +43,7 @@ var (
 	ErrNoRouterFound     = fmt.Errorf("no router found for model")
 	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
 	ErrNoLocalModelFound = fmt.Errorf("local model not found")
+	ErrInferencePaused   = fmt.Errorf("all inference is paused")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -85,6 +86,15 @@ func ShouldIgnoreWebsocket(r *http.Request, cfg config.Config) bool {
 // proxy). It is never written to the connection — the client is already gone —
 // so it only ever appears in the access log and the activity store.
 const StatusClientClosedRequest = 499
+
+// IsInformationalStatus reports whether code is a 1xx interim status such as
+// 100 Continue or 103 Early Hints. These precede the final response and may be
+// sent more than once, so a response recorder must forward them without
+// treating them as the response status. 101 Switching Protocols is excluded: it
+// ends the HTTP exchange and is handled through Hijack.
+func IsInformationalStatus(code int) bool {
+	return code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols
+}
 
 // StatusMarker is implemented by the response recorders in the middleware
 // chain. It lets a status be recorded for logging and metrics without writing
@@ -182,6 +192,8 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 	case errors.Is(err, ErrNoRouterFound):
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
+	case errors.Is(err, ErrInferencePaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrInferencePaused.Error())
 	default:
 		SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("unspecific error: %v", err))
 	}
@@ -570,6 +582,22 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	// after parsing.
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	if strings.Contains(contentType, "multipart/form-data") {
+		// Uploads larger than MaxMultiPartSize are spooled to temp files.
+		// ParseMultipartForm can set MultipartForm and still fail (a URL
+		// query parse error falls through after the read), so clean up on
+		// every path: the server only removes the form of the request it
+		// created, and middlewares pass WithContext copies. The body is
+		// restored from bodyBytes, so later handlers can parse it again;
+		// clear the parsed fields so a re-parse starts fresh instead of
+		// appending duplicate values to the old ones.
+		defer func() {
+			if r.MultipartForm != nil {
+				r.MultipartForm.RemoveAll()
+				r.MultipartForm = nil
+				r.Form = nil
+				r.PostForm = nil
+			}
+		}()
 		if err := r.ParseMultipartForm(MaxMultiPartSize); err != nil {
 			return ReqContextData{}, fmt.Errorf("error parsing multipart form: %w", err)
 		}
@@ -587,9 +615,26 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	}, nil
 }
 
-// extractAPIKey pulls a candidate API key from the request, preferring Basic,
+// KeySource says which part of a request an API key was read from.
+type KeySource int
+
+const (
+	KeySourceNone   KeySource = iota
+	KeySourceBasic            // Authorization: Basic, password field
+	KeySourceBearer           // Authorization: Bearer
+	KeySourceHeader           // x-api-key
+)
+
+// ExtractAPIKey pulls a candidate API key from the request, preferring Basic,
 // then Bearer, then x-api-key.
 func ExtractAPIKey(r *http.Request) string {
+	key, _ := ExtractAPIKeyWithSource(r)
+	return key
+}
+
+// ExtractAPIKeyWithSource is ExtractAPIKey that also reports where the key
+// came from. An empty key has KeySourceNone.
+func ExtractAPIKeyWithSource(r *http.Request) (string, KeySource) {
 	var bearerKey, basicKey string
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		scheme, credentials, ok := strings.Cut(auth, " ")
@@ -609,10 +654,12 @@ func ExtractAPIKey(r *http.Request) string {
 
 	switch {
 	case basicKey != "":
-		return basicKey
+		return basicKey, KeySourceBasic
 	case bearerKey != "":
-		return bearerKey
-	default:
-		return r.Header.Get("x-api-key")
+		return bearerKey, KeySourceBearer
 	}
+	if key := r.Header.Get("x-api-key"); key != "" {
+		return key, KeySourceHeader
+	}
+	return "", KeySourceNone
 }

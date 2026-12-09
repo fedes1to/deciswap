@@ -42,6 +42,7 @@ type FIFO struct {
 	effects Effects
 
 	limits   map[string]int
+	costs    map[string]int64
 	active   map[string]*activeSwap
 	reserved map[string]int
 	inFlight map[string]int
@@ -55,7 +56,9 @@ type FIFO struct {
 // when set to a value greater than zero.
 func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.FifoConfig, models map[string]config.ModelConfig, eff Effects) *FIFO {
 	limits := make(map[string]int, len(models))
+	costs := make(map[string]int64, len(models))
 	for id, mc := range models {
+		costs[id] = mc.EvictCost
 		limit := defaultConcurrencyLimit
 		if mc.ConcurrencyLimit > 0 {
 			limit = mc.ConcurrencyLimit
@@ -70,6 +73,7 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 		cfg:      cfg,
 		effects:  eff,
 		limits:   limits,
+		costs:    costs,
 		active:   make(map[string]*activeSwap),
 		reserved: make(map[string]int),
 		inFlight: make(map[string]int),
@@ -116,7 +120,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	running := s.runningSet(req.Model)
-	evict := s.planner.EvictionFor(req.Model, running)
+	evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
@@ -271,6 +275,33 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	s.drainQueue()
 }
 
+// Evictions plans each target with the same inputs as OnRequest.
+func (s *FIFO) Evictions(targets []string) map[string]Eviction {
+	out := make(map[string]Eviction, len(targets))
+	for _, target := range targets {
+		state, ok := s.effects.ModelState(target)
+		if !ok {
+			continue
+		}
+		// A request for a target with a swap in flight joins that swap
+		// (OnRequest step 2), so it stops nothing beyond what is committed.
+		if _, swapping := s.active[target]; swapping {
+			if state != process.StateReady {
+				state = process.StateStarting
+			}
+			out[target] = Eviction{State: state}
+			continue
+		}
+		evict := s.planner.EvictionFor(target, s.runningSet(target), s.inFlight)
+		var cost int64
+		for _, id := range evict {
+			cost += s.costs[id]
+		}
+		out[target] = Eviction{Models: evict, Cost: cost, State: state}
+	}
+	return out
+}
+
 // OnShutdown grants err to every waiter still held by the scheduler.
 func (s *FIFO) OnShutdown(err error) {
 	for _, sw := range s.active {
@@ -371,9 +402,8 @@ func (s *FIFO) limit(modelID string) int {
 	return defaultConcurrencyLimit
 }
 
-// startSwap records the swap as active and launches it via Effects. running is
-// the set EvictionFor saw, forwarded to OnSwapStart so the planner logs against
-// the same picture it decided on.
+// startSwap records the swap as active and launches it via Effects. It passes
+// the same running set and in-flight counts to the planner for logging.
 func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
 	s.nextGeneration++
 	sw := &activeSwap{
@@ -383,7 +413,7 @@ func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
 		waiters:    []HandlerReq{initial},
 	}
 	s.active[initial.Model] = sw
-	s.planner.OnSwapStart(initial.Model, running)
+	s.planner.OnSwapStart(initial.Model, running, s.inFlight)
 	sw.cancel = s.effects.StartSwap(initial.Model, sw.generation, evict)
 }
 
@@ -428,7 +458,7 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		running := s.runningSet(req.Model)
-		evict := s.planner.EvictionFor(req.Model, running)
+		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
 			s.grantHandler(req, req.Model)

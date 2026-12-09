@@ -57,7 +57,7 @@ func newAuthDecisionServer(t *testing.T, choice string) (*Server, *auth.Service)
 		w.Write([]byte(`{"answered_by":"` + model + `"}`))
 	}
 
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	svc, err := auth.New(context.Background(), st.Auth(), auth.Options{})

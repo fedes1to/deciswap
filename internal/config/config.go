@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -144,8 +145,30 @@ type HookOnStartup struct {
 	Profile string   `yaml:"profile"`
 }
 
+// Store configures where llama-swap persists data.
 type Store struct {
+	// Path is the SQLite database file for activity logs.
 	Path string `yaml:"path"`
+	// PersistCaptures keeps request/response captures in a second SQLite
+	// file next to Path; see CapturesPath. When false, captures are kept in
+	// memory. Their total size is bounded by captureBuffer either way.
+	PersistCaptures bool `yaml:"persistCaptures"`
+}
+
+// CapturesPath returns the captures database file for this store, or "" when
+// captures are not persisted. It is derived from Path so the two files always
+// travel together: /path/to/metrics.db stores captures in
+// /path/to/metrics_captures.db.
+func (s *Store) CapturesPath() string {
+	if s == nil || !s.PersistCaptures {
+		return ""
+	}
+	path := strings.TrimSpace(s.Path)
+	if path == "" {
+		return ""
+	}
+	ext := filepath.Ext(path)
+	return strings.TrimSuffix(path, ext) + "_captures" + ext
 }
 
 type UIConfig struct {
@@ -232,6 +255,10 @@ type Config struct {
 	// map aliases to actual model IDs
 	aliases map[string]string
 
+	// peerModels indexes literal and discovered peer models. It is shared by
+	// copies of this Config so catalog updates reach every holder.
+	peerModels *peerModels
+
 	// automatic port assignments
 	StartPort int `yaml:"startPort"`
 
@@ -244,8 +271,13 @@ type Config struct {
 	// present aliases to /v1/models OpenAI API listing
 	IncludeAliasesInList bool `yaml:"includeAliasesInList"`
 
-	// support API keys, see issue #433, #50, #251
+	// support API keys, see issue #433, #50, #251. Read the effective auth
+	// chain with EffectiveAuth rather than this field.
 	RequiredAPIKeys []string `yaml:"apiKeys"`
+
+	// Auth is the ordered chain of auth hooks; nil when not configured. It
+	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
+	Auth []AuthHook `yaml:"auth"`
 
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`
@@ -338,6 +370,9 @@ func (c *Config) ResolveBaseModel(search string) (string, bool) {
 		return realName, true
 	}
 	if _, _, found := c.ResolvePeerModel(search); found {
+		return search, true
+	}
+	if _, _, found := c.DiscoveryPeerFor(search); found {
 		return search, true
 	}
 	return "", false

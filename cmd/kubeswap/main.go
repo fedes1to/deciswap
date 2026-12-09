@@ -210,6 +210,27 @@ func parseKeyValues(entries []string, what string) (map[string]string, error) {
 	return out, nil
 }
 
+// parseAnnotations parses repeated "K=V" entries, validating K with the
+// API server's own annotation key rule (the label-key rule, case-
+// insensitive — objectmeta.ValidateAnnotations lowercases before checking)
+// so bad keys fail at flag parse instead of at Deployment creation.
+// Values are free-form: they may contain '=', spaces and be any length
+// (the API server's cap is the 256KiB total per object).
+func parseAnnotations(entries []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, e := range entries {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid --annotation %q (want key=value)", e)
+		}
+		if errs := content.IsLabelKey(strings.ToLower(k)); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid --annotation key %q: %v", k, errs)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 // parseGPUs parses "resource=count" entries like "amd.com/gpu=1"; the count
 // is a positive whole number — GPUs are exclusive, non-shareable devices, so
 // fractions and words like "many" are errors, not quantities.
@@ -379,12 +400,14 @@ const (
 	volNFS      volumeKind = "nfs"
 )
 
-// volumeSpec is one parsed --volume entry: kind:name:path[:ro].
+// volumeSpec is one parsed --volume entry, including emptyDir-specific options.
 type volumeSpec struct {
-	Kind     volumeKind
-	Name     string
-	Path     string
-	ReadOnly bool
+	Kind      volumeKind
+	Name      string
+	Path      string
+	ReadOnly  bool
+	Medium    string
+	SizeLimit *resource.Quantity
 }
 
 // parseVolumes parses "kind:name:path[:ro]" entries. kind is pvc, emptydir,
@@ -394,7 +417,7 @@ func parseVolumes(entries []string) ([]volumeSpec, error) {
 	out := make([]volumeSpec, 0, len(entries))
 	for _, e := range entries {
 		fields := strings.Split(e, ":")
-		if len(fields) < 3 || len(fields) > 4 {
+		if len(fields) < 3 {
 			return nil, fmt.Errorf("invalid --volume %q (want pvc|emptydir|hostpath|nfs:name:path[:ro])", e)
 		}
 		kind := volumeKind(fields[0])
@@ -412,11 +435,21 @@ func parseVolumes(entries []string) ([]volumeSpec, error) {
 			}
 		}
 		spec := volumeSpec{Kind: kind, Name: fields[1], Path: fields[2]}
-		if len(fields) == 4 {
-			if fields[3] != "ro" {
-				return nil, fmt.Errorf("invalid --volume %q (access mode must be 'ro')", e)
+		for _, option := range fields[3:] {
+			switch {
+			case option == "ro" && !spec.ReadOnly:
+				spec.ReadOnly = true
+			case strings.HasPrefix(option, "size=") && kind == volEmptyDir && spec.SizeLimit == nil:
+				quantity, err := resource.ParseQuantity(strings.TrimPrefix(option, "size="))
+				if err != nil || quantity.Sign() <= 0 {
+					return nil, fmt.Errorf("invalid --volume %q (emptydir size must be a positive Kubernetes quantity)", e)
+				}
+				spec.SizeLimit = &quantity
+			case option == "medium=Memory" && kind == volEmptyDir && spec.Medium == "":
+				spec.Medium = "Memory"
+			default:
+				return nil, fmt.Errorf("invalid --volume %q (unknown, repeated or unsupported option %q)", e, option)
 			}
-			spec.ReadOnly = true
 		}
 		out = append(out, spec)
 	}

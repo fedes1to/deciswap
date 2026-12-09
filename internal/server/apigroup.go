@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -13,8 +14,8 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
-	"github.com/mostlygeek/llama-swap/internal/perf"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
@@ -44,6 +45,15 @@ type apiModel struct {
 	// LoadingMessage is the loading step the upstream last reported. Only set
 	// while the model is starting.
 	LoadingMessage string `json:"loadingMessage,omitempty"`
+	// Modalities mirrors the architecture block /v1/models reports, shaped to
+	// the UI's Model.modalities so the SSE feed and the OpenAI listing agree.
+	// Nil for peers and models without declared or discovered modalities.
+	Modalities *apiModalities `json:"modalities,omitempty"`
+}
+
+type apiModalities struct {
+	In  []string `json:"in,omitempty"`
+	Out []string `json:"out,omitempty"`
 }
 
 // apiModelLaunch is the read-only launch configuration the model detail page
@@ -242,7 +252,17 @@ func (s *Server) modelStatus() []apiModel {
 		// shutdownCtx rather than a request: modelStatus is also called from
 		// event callbacks that have no request of their own.
 		caps := s.resolveCapabilities(s.shutdownCtx, id, mc)
-		_, capsMap, _, ctxLen := renderCapabilities(caps)
+		arch, capsMap, _, ctxLen := renderCapabilities(caps)
+		var modalities *apiModalities
+		if in, ok := arch["input_modalities"].([]string); ok {
+			modalities = &apiModalities{In: in}
+		}
+		if out, ok := arch["output_modalities"].([]string); ok {
+			if modalities == nil {
+				modalities = &apiModalities{}
+			}
+			modalities.Out = out
+		}
 		models = append(models, apiModel{
 			Id:              id,
 			Name:            mc.Name,
@@ -251,6 +271,7 @@ func (s *Server) modelStatus() []apiModel {
 			Unlisted:        mc.Unlisted,
 			Aliases:         mc.Aliases,
 			Capabilities:    capsMap,
+			Modalities:      modalities,
 			ContextLength:   ctxLen,
 			ReadySince:      readySince,
 			UptimeMs:        uptimeMs,
@@ -259,9 +280,17 @@ func (s *Server) modelStatus() []apiModel {
 		})
 	}
 
-	for peerID, peer := range s.cfg.Peers {
-		for _, modelID := range peer.Models {
-			models = append(models, apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID})
+	for peerID := range s.cfg.Peers {
+		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
+			m := apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID}
+			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
+				m.Name, _ = record["name"].(string)
+				m.Description, _ = record["description"].(string)
+				if n, ok := record["context_length"].(float64); ok {
+					m.ContextLength = int(n)
+				}
+			}
+			models = append(models, m)
 		}
 	}
 
@@ -440,49 +469,6 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 	return query, nil
 }
 
-// handleAPIPerformance serves the buffered system/GPU stats, optionally
-// filtered to samples after the ?after=<RFC3339> timestamp.
-func (s *Server) handleAPIPerformance(w http.ResponseWriter, r *http.Request) {
-	if s.perf == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(w).Encode(map[string]bool{"enabled": false})
-		return
-	}
-
-	sysStats, gpuStats := s.perf.Current()
-
-	if afterStr := r.URL.Query().Get("after"); afterStr != "" {
-		after, err := time.Parse(time.RFC3339, afterStr)
-		if err != nil {
-			swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid 'after' timestamp, use RFC3339 format")
-			return
-		}
-		filteredSys := make([]perf.SysStat, 0, len(sysStats))
-		for _, st := range sysStats {
-			if st.Timestamp.After(after) {
-				filteredSys = append(filteredSys, st)
-			}
-		}
-		sysStats = filteredSys
-
-		filteredGpu := make([]perf.GpuStat, 0, len(gpuStats))
-		for _, g := range gpuStats {
-			if g.Timestamp.After(after) {
-				filteredGpu = append(filteredGpu, g)
-			}
-		}
-		gpuStats = filteredGpu
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"enabled":   true,
-		"sys_stats": sysStats,
-		"gpu_stats": gpuStats,
-	})
-}
-
 // handleAPIVersion serves the build metadata.
 func (s *Server) handleAPIVersion(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -529,8 +515,8 @@ func (s *Server) tailcatExposedModelIDs() []string {
 	for selectorID := range s.cfg.Selectors {
 		candidates[selectorID] = struct{}{}
 	}
-	for peerID, peer := range s.cfg.Peers {
-		for _, modelID := range peer.Models {
+	for peerID := range s.cfg.Peers {
+		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
 			candidates[config.PeerModelFQN(peerID, modelID)] = struct{}{}
 			if resolvedPeer, resolvedModel, found := s.cfg.ResolvePeerModel(modelID); found &&
 				resolvedPeer == peerID && resolvedModel == modelID {
@@ -568,10 +554,11 @@ func (s *Server) handleAPIHardware(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleAPICapture returns the stored request/response capture for a metric ID.
+// handleAPICapture returns the stored request/response capture for the
+// capture ID recorded on an activity row.
 func (s *Server) handleAPICapture(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
+	id := r.PathValue("id")
+	if !store.ValidCaptureID(id) {
 		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid capture ID")
 		return
 	}
@@ -613,6 +600,7 @@ const (
 	msgTypeInFlight    messageType = "inflight"
 	msgTypeUIConfig    messageType = "uiConfig"
 	msgTypeProfile     messageType = "profileChanged"
+	msgTypePause       messageType = "pauseChanged"
 )
 
 // sendDropReportInterval is how often an SSE handler reports messages that
@@ -704,8 +692,8 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 }
 
 // handleAPIEvents streams server events (model status, activity, in-flight
-// requests, UI config, profile changes) to the client as Server-Sent Events.
-// Log data has its own stream, handleAPILogEvents.
+// requests, UI config, profile and pause changes) to the client as Server-Sent
+// Events. Log data has its own stream, handleAPILogEvents.
 func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 	s.serveSSE(w, r, "handleAPIEvents", func(send func(messageEnvelope)) func() {
 		sendModels := func() {
@@ -742,23 +730,32 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		sendPause := func() {
+			if j, err := json.Marshal(map[string]bool{"paused": s.pause.Paused()}); err == nil {
+				send(messageEnvelope{Type: msgTypePause, Data: string(j)})
+			}
+		}
+
 		unsubscribe := []context.CancelFunc{
 			event.On(func(e swaputil.ProcessStateChangeEvent) { sendModels() }),
 			event.On(func(e swaputil.ProcessLoadingEvent) { sendModels() }),
 			event.On(func(e swaputil.ModelCapabilitiesChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.ConfigFileChangedEvent) { sendModels() }),
+			event.On(func(e swaputil.PeerCatalogChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.ProfileChangedEvent) {
 				sendProfile()
 				sendModels()
 			}),
 			event.On(func(e ActivityLogEvent) { sendActivity(e.Metrics.ID) }),
 			event.On(func(e swaputil.InFlightRequestsEvent) { sendInFlight(e) }),
+			event.On(func(e swaputil.InferencePausedEvent) { sendPause() }),
 		}
 
 		// initial payload
 		sendModels()
 		sendUIConfig()
 		sendProfile()
+		sendPause()
 		sendInFlight(s.inflight.Current())
 
 		return func() { cancelAll(unsubscribe) }
@@ -845,4 +842,61 @@ func (s *Server) handleAPIForceUnloadModel(w http.ResponseWriter, r *http.Reques
 	s.local.Unload(forceStopTimeout, realName)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"msg": "ok", "forced": "true", "model": realName})
+}
+
+// apiPeer is a configured peer as reported by /api/peers.
+type apiPeer struct {
+	ID      string                    `json:"id"`
+	Models  int                       `json:"models"`
+	Catalog *router.PeerCatalogStatus `json:"catalog,omitempty"`
+}
+
+// peerStatus returns each configured peer, how many models it provides and,
+// for peers with a catalog, the state of model discovery, sorted by ID.
+func (s *Server) peerStatus() []apiPeer {
+	statuses := make(map[string]router.PeerCatalogStatus)
+	for _, status := range s.peer.CatalogStatus() {
+		statuses[status.PeerID] = status
+	}
+
+	peers := make([]apiPeer, 0, len(s.cfg.Peers))
+	for peerID := range s.cfg.Peers {
+		p := apiPeer{ID: peerID, Models: len(s.cfg.PeerModelIDs(peerID))}
+		if status, ok := statuses[peerID]; ok {
+			p.Catalog = &status
+		}
+		peers = append(peers, p)
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
+	return peers
+}
+
+// handleAPIPeers reports each configured peer, how many models it provides
+// and, for peers with a catalog, the state of model discovery.
+func (s *Server) handleAPIPeers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.peerStatus())
+}
+
+// handleAPIRefreshPeer fetches a peer's model catalog now and responds with
+// the peer's updated status. Peers without model discovery are a no-op. A
+// failed fetch keeps the last model list and responds 502 with the error.
+func (s *Server) handleAPIRefreshPeer(w http.ResponseWriter, r *http.Request) {
+	peerID := r.PathValue("peer")
+	if _, err := s.peer.RefreshCatalog(r.Context(), peerID); err != nil {
+		if errors.Is(err, router.ErrPeerNotFound) {
+			swaputil.SendResponse(w, r, http.StatusNotFound, "peer not found: "+peerID)
+			return
+		}
+		swaputil.SendResponse(w, r, http.StatusBadGateway, "refreshing peer "+peerID+": "+err.Error())
+		return
+	}
+	for _, p := range s.peerStatus() {
+		if p.ID == peerID {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(p)
+			return
+		}
+	}
+	swaputil.SendResponse(w, r, http.StatusNotFound, "peer not found: "+peerID)
 }

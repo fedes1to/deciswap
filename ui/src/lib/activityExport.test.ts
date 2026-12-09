@@ -26,6 +26,7 @@ function entry(overrides: Partial<ActivityLogEntry> = {}): ActivityLogEntry {
       cache_tokens: 0,
       draft_tokens: 0,
       draft_acc_tokens: 0,
+      draft_rounds: -1,
       input_tokens: 0,
       output_tokens: 0,
       prompt_per_second: -1,
@@ -61,6 +62,9 @@ describe("summarizeActivity", () => {
       outputTokens: 0,
       draftTokens: 0,
       draftAccTokens: 0,
+      draftRounds: 0,
+      draftTokensWithRounds: 0,
+      draftAccTokensWithRounds: 0,
       promptPerSecond: -1,
       tokensPerSecond: -1,
       startedAt: "",
@@ -89,6 +93,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 100,
           draft_tokens: 10,
           draft_acc_tokens: 6,
+          draft_rounds: 4,
           input_tokens: 200,
           output_tokens: 50,
           prompt_per_second: 100,
@@ -101,6 +106,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 20,
           draft_tokens: 30,
           draft_acc_tokens: 12,
+          draft_rounds: -1,
           input_tokens: 300,
           output_tokens: 150,
           prompt_per_second: 300,
@@ -115,6 +121,11 @@ describe("summarizeActivity", () => {
     expect(summary.outputTokens).toBe(200);
     expect(summary.draftTokens).toBe(40);
     expect(summary.draftAccTokens).toBe(18);
+    // Only the first row reported rounds (4); the second (-1) adds nothing.
+    expect(summary.draftRounds).toBe(4);
+    // Token totals for the per-round ratios also exclude the row without rounds.
+    expect(summary.draftTokensWithRounds).toBe(10);
+    expect(summary.draftAccTokensWithRounds).toBe(6);
   });
 
   it("weights average speeds by tokens rather than by request", () => {
@@ -125,6 +136,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 0,
           draft_tokens: 0,
           draft_acc_tokens: 0,
+          draft_rounds: -1,
           input_tokens: 200,
           output_tokens: 0,
           prompt_per_second: 100,
@@ -136,6 +148,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 0,
           draft_tokens: 0,
           draft_acc_tokens: 0,
+          draft_rounds: -1,
           input_tokens: 300,
           output_tokens: 0,
           prompt_per_second: 300,
@@ -150,6 +163,79 @@ describe("summarizeActivity", () => {
     expect(summary.tokensPerSecond).toBe(-1);
   });
 
+  it("weights the prompt speed by processed tokens, not cached ones", () => {
+    // 1000 prompt tokens, 900 cached: 100 processed at 100 t/s => 1s.
+    // 300 prompt tokens, none cached: 300 processed at 300 t/s => 1s.
+    const summary = summarizeActivity([
+      entry({
+        tokens: {
+          cache_tokens: 900,
+          draft_tokens: 0,
+          draft_acc_tokens: 0,
+          draft_rounds: -1,
+          input_tokens: 1000,
+          output_tokens: 0,
+          prompt_per_second: 100,
+          tokens_per_second: -1,
+        },
+      }),
+      entry({
+        tokens: {
+          cache_tokens: -1,
+          draft_tokens: 0,
+          draft_acc_tokens: 0,
+          draft_rounds: -1,
+          input_tokens: 300,
+          output_tokens: 0,
+          prompt_per_second: 300,
+          tokens_per_second: -1,
+        },
+      }),
+    ]);
+
+    expect(summary.promptPerSecond).toBeCloseTo(200, 6);
+  });
+
+  it("keeps older rows whose cached count exceeds input_tokens", () => {
+    // Before input_tokens included the cache, llama-server rows stored the
+    // processed count there; such a row is weighted by input_tokens.
+    const summary = summarizeActivity([
+      entry({
+        tokens: {
+          cache_tokens: 5000,
+          draft_tokens: 0,
+          draft_acc_tokens: 0,
+          draft_rounds: -1,
+          input_tokens: 200,
+          output_tokens: 0,
+          prompt_per_second: 100,
+          tokens_per_second: -1,
+        },
+      }),
+    ]);
+
+    expect(summary.promptPerSecond).toBeCloseTo(100, 6);
+  });
+
+  it("leaves fully cached rows out of the prompt speed", () => {
+    const summary = summarizeActivity([
+      entry({
+        tokens: {
+          cache_tokens: 500,
+          draft_tokens: 0,
+          draft_acc_tokens: 0,
+          draft_rounds: -1,
+          input_tokens: 500,
+          output_tokens: 0,
+          prompt_per_second: 999,
+          tokens_per_second: -1,
+        },
+      }),
+    ]);
+
+    expect(summary.promptPerSecond).toBe(-1);
+  });
+
   it("ignores rows with unreported speeds or no tokens", () => {
     const summary = summarizeActivity([
       entry({
@@ -157,6 +243,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 0,
           draft_tokens: 0,
           draft_acc_tokens: 0,
+          draft_rounds: -1,
           input_tokens: 100,
           output_tokens: 40,
           prompt_per_second: -1,
@@ -168,6 +255,7 @@ describe("summarizeActivity", () => {
           cache_tokens: 0,
           draft_tokens: 0,
           draft_acc_tokens: 0,
+          draft_rounds: -1,
           input_tokens: 0,
           output_tokens: 0,
           prompt_per_second: 999,
@@ -185,6 +273,7 @@ describe("activityCellText", () => {
   const row = entry({
     id: 42,
     model: "llama-3",
+    task: "embedding",
     req_path: "/v1/embeddings",
     resp_status_code: 500,
     resp_content_type: "text/event-stream",
@@ -194,6 +283,7 @@ describe("activityCellText", () => {
       cache_tokens: 1024,
       draft_tokens: 10,
       draft_acc_tokens: 5,
+      draft_rounds: 4,
       input_tokens: 2048,
       output_tokens: 512,
       prompt_per_second: 123.456,
@@ -205,6 +295,7 @@ describe("activityCellText", () => {
     expect(activityCellText(row, "id")).toBe("42");
     expect(activityCellText(row, "time")).toBe("2026-06-25 12:34:56");
     expect(activityCellText(row, "model")).toBe("llama-3");
+    expect(activityCellText(row, "task")).toBe("embedding");
     expect(activityCellText(row, "req_path")).toBe("/v1/embeddings");
     expect(activityCellText(row, "resp_status_code")).toBe("500");
     expect(activityCellText(row, "resp_content_type")).toBe("text/event-stream");
@@ -212,6 +303,8 @@ describe("activityCellText", () => {
     expect(activityCellText(row, "prompt")).toBe((2048).toLocaleString());
     expect(activityCellText(row, "generated")).toBe((512).toLocaleString());
     expect(activityCellText(row, "drafted")).toBe("50.0% (5/10)");
+    expect(activityCellText(row, "draft_acc_per_round")).toBe("1.25");
+    expect(activityCellText(row, "draft_per_round")).toBe("2.50");
     expect(activityCellText(row, "prompt_speed")).toBe("123.46 t/s");
     expect(activityCellText(row, "gen_speed")).toBe("unknown");
     expect(activityCellText(row, "duration")).toBe("2.50s");
@@ -220,11 +313,14 @@ describe("activityCellText", () => {
 
   it("renders dashes for empty values", () => {
     const empty = entry({ req_path: "", resp_content_type: "", resp_status_code: 0 });
+    expect(activityCellText(empty, "task")).toBe("-");
     expect(activityCellText(empty, "req_path")).toBe("-");
     expect(activityCellText(empty, "resp_content_type")).toBe("-");
     expect(activityCellText(empty, "resp_status_code")).toBe("-");
     expect(activityCellText(empty, "cached")).toBe("-");
     expect(activityCellText(empty, "drafted")).toBe("-");
+    expect(activityCellText(empty, "draft_acc_per_round")).toBe("-");
+    expect(activityCellText(empty, "draft_per_round")).toBe("-");
     expect(activityCellText(empty, "meta")).toBe("-");
   });
 
@@ -277,7 +373,8 @@ describe("summaryMarkdown", () => {
           cache_tokens: 12480,
           draft_tokens: 240,
           draft_acc_tokens: 148,
-          input_tokens: 5678,
+          draft_rounds: 120,
+          input_tokens: 18158,
           output_tokens: 1904,
           prompt_per_second: 412.3,
           tokens_per_second: 48.15,
@@ -292,11 +389,52 @@ describe("summaryMarkdown", () => {
         "| Range | 2026-08-16 09:12:03 → 2026-08-16 09:12:03 |",
         "| Duration | 41.90s |",
         `| Cached | ${(12480).toLocaleString()} |`,
-        `| Prompt | ${(5678).toLocaleString()} (412.30 t/s) |`,
+        `| Prompt | ${(18158).toLocaleString()} (412.30 t/s) |`,
         `| Generated | ${(1904).toLocaleString()} (48.15 t/s) |`,
         "| Drafted | 61.7% 148/240 |",
+        "| Accepted/Round | 1.23 |",
+        "| Drafted/Round | 2.00 |",
       ].join("\n")
     );
+  });
+
+  it("computes per-round ratios over only the rows that reported rounds", () => {
+    // Row two drafted far more tokens but never reported rounds; its tokens
+    // must not inflate the per-round averages (4.50/10.00 would be wrong).
+    const summary = summarizeActivity([
+      entry({
+        timestamp: new Date(2026, 7, 16, 9, 12, 3).toISOString(),
+        tokens: {
+          cache_tokens: 0,
+          draft_tokens: 10,
+          draft_acc_tokens: 6,
+          draft_rounds: 4,
+          input_tokens: 200,
+          output_tokens: 50,
+          prompt_per_second: 100,
+          tokens_per_second: 25,
+        },
+      }),
+      entry({
+        timestamp: new Date(2026, 7, 16, 9, 13, 3).toISOString(),
+        tokens: {
+          cache_tokens: 0,
+          draft_tokens: 30,
+          draft_acc_tokens: 12,
+          draft_rounds: -1,
+          input_tokens: 300,
+          output_tokens: 150,
+          prompt_per_second: 300,
+          tokens_per_second: 75,
+        },
+      }),
+    ]);
+
+    const markdown = summaryMarkdown(summary);
+    expect(markdown).toContain("| Accepted/Round | 1.50 |");
+    expect(markdown).toContain("| Drafted/Round | 2.50 |");
+    // The overall Drafted acceptance rate still covers every row (18/40).
+    expect(markdown).toContain("| Drafted | 45.0% 18/40 |");
   });
 
   it("reports zeros and unknown speeds for an empty page", () => {
@@ -310,6 +448,8 @@ describe("summaryMarkdown", () => {
         "| Prompt | 0 (unknown) |",
         "| Generated | 0 (unknown) |",
         "| Drafted | - |",
+        "| Accepted/Round | - |",
+        "| Drafted/Round | - |",
       ].join("\n")
     );
   });

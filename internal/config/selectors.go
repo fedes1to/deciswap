@@ -14,6 +14,7 @@ const (
 	SelectorStrategyPin       = "pin"
 	SelectorStrategySpillover = "spillover"
 	SelectorStrategyDecision  = "decision"
+	SelectorStrategyFit       = "fit"
 )
 
 // Decision selector session modes. "request" is the original stateless
@@ -63,6 +64,10 @@ type SelectorSettings struct {
 	// Context overrides the context length advertised for a selector. Zero
 	// means "derive it": the smallest context among the selector's targets.
 	Context int `yaml:"context,omitempty" json:"context,omitempty"`
+
+	// NoEvict makes a fit selector reject the request (429) instead of
+	// choosing a target that would stop a running model.
+	NoEvict bool `yaml:"no_evict" json:"no_evict"`
 }
 
 // SelectorRoute is one choice a decision selector can make. The label is the
@@ -139,7 +144,7 @@ func validateSelectors(config Config) error {
 		}
 
 		switch selector.Strategy {
-		case SelectorStrategyPin, SelectorStrategyWarm, SelectorStrategySpillover:
+		case SelectorStrategyPin, SelectorStrategyWarm, SelectorStrategySpillover, SelectorStrategyFit:
 		case SelectorStrategyDecision:
 			derived, err := validateDecisionSelector(config, selectorID, selector)
 			if err != nil {
@@ -150,7 +155,10 @@ func validateSelectors(config Config) error {
 		case "":
 			return fmt.Errorf("selectors.%s.strategy is required", selectorID)
 		default:
-			return fmt.Errorf("selectors.%s.strategy: unknown strategy %q (valid: warm, pin, spillover, decision)", selectorID, selector.Strategy)
+			return fmt.Errorf("selectors.%s.strategy: unknown strategy %q (valid: warm, pin, spillover, decision, fit)", selectorID, selector.Strategy)
+		}
+		if selector.Settings.NoEvict && selector.Strategy != SelectorStrategyFit {
+			return fmt.Errorf("selectors.%s.settings.no_evict only applies to strategy %q", selectorID, SelectorStrategyFit)
 		}
 		if len(selector.Routes) > 0 {
 			return fmt.Errorf("selectors.%s.routes is only valid for strategy %q", selectorID, SelectorStrategyDecision)
@@ -170,7 +178,7 @@ func validateSelectors(config Config) error {
 			}
 
 			realName, local := config.RealModelName(target)
-			if selector.Strategy == SelectorStrategyWarm {
+			if selector.Strategy == SelectorStrategyWarm || selector.Strategy == SelectorStrategyFit {
 				if !local {
 					return fmt.Errorf("selectors.%s.targets[%d] must resolve to a local model for strategy %q", selectorID, i, selector.Strategy)
 				}
@@ -179,11 +187,25 @@ func validateSelectors(config Config) error {
 				if local {
 					localTargets = append(localTargets, realName)
 				} else {
-					peerID, modelID, _ := config.ResolvePeerModel(target)
-					realName = PeerModelFQN(peerID, modelID)
+					if peerID, modelID, found := config.ResolvePeerModel(target); found {
+						realName = PeerModelFQN(peerID, modelID)
+					} else {
+						// A model expected from a peer's catalog.
+						realName = target
+					}
 				}
 				resolvedTargets = append(resolvedTargets, realName)
 			}
+			if selector.Strategy == SelectorStrategyFit {
+				resolvedTargets = append(resolvedTargets, realName)
+			}
+		}
+
+		if selector.Strategy == SelectorStrategyFit {
+			if err := checkDuplicateTargets(selectorID, resolvedTargets); err != nil {
+				return err
+			}
+			continue
 		}
 
 		if selector.Strategy != SelectorStrategySpillover {
@@ -193,12 +215,8 @@ func validateSelectors(config Config) error {
 			return fmt.Errorf("selectors.%s.settings.spillover must be >= 1", selectorID)
 		}
 
-		seen := make(map[string]struct{}, len(resolvedTargets))
-		for _, target := range resolvedTargets {
-			if _, duplicate := seen[target]; duplicate {
-				return fmt.Errorf("selectors.%s.targets contains duplicate resolved model %q", selectorID, target)
-			}
-			seen[target] = struct{}{}
+		if err := checkDuplicateTargets(selectorID, resolvedTargets); err != nil {
+			return err
 		}
 		if err := validateSpilloverCoexistence(config, selectorID, localTargets); err != nil {
 			return err
@@ -295,6 +313,27 @@ func validateDecisionModel(config Config, selectorID, field, model string) error
 	}
 	if _, found := config.ResolveBaseModel(model); !found {
 		return fmt.Errorf("selectors.%s.%s references unknown model %q", selectorID, field, model)
+	}
+	return nil
+}
+
+// SelectorEnabled reports whether a selector can serve requests with the
+// configured router. A fit selector needs the capacity router's eviction
+// costs; with any other router it is ignored rather than rejected, so a
+// config can switch routers without editing its selectors.
+func (c Config) SelectorEnabled(selector SelectorConfig) bool {
+	return selector.Strategy != SelectorStrategyFit || c.Routing.Router.Use == "capacity"
+}
+
+// checkDuplicateTargets rejects targets that resolve to the same model, such as
+// a model listed alongside one of its aliases.
+func checkDuplicateTargets(selectorID string, resolved []string) error {
+	seen := make(map[string]struct{}, len(resolved))
+	for _, target := range resolved {
+		if _, duplicate := seen[target]; duplicate {
+			return fmt.Errorf("selectors.%s.targets contains duplicate resolved model %q", selectorID, target)
+		}
+		seen[target] = struct{}{}
 	}
 	return nil
 }

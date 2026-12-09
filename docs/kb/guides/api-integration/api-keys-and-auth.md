@@ -1,10 +1,10 @@
 ---
 title: API keys, admin auth, and keeping secrets out of your config
-summary: Legacy apiKeys grant full access; scoped keys and an admin account with TOTP limit what a client can reach.
+summary: Legacy apiKeys grant full access; scoped keys and an admin account with TOTP limit what a client can reach; auth hooks chain policies.
 category: guides
-tags: [security, api-keys, auth, admin, totp, recovery-codes, sessions, csrf, secrets, env, access-control, permissions]
-config_keys: [apiKeys, macros, peers.*.apiKey, models.*.env, store.path]
-updated: 2026-10-16
+tags: [security, api-keys, auth, admin, totp, recovery-codes, sessions, csrf, secrets, env, access-control, permissions, rate-limit, users]
+config_keys: [apiKeys, auth, macros, peers.*.apiKey, models.*.env, store.path]
+updated: 2026-12-05
 ---
 
 # API keys, admin auth, and keeping secrets out of your config
@@ -402,6 +402,53 @@ acceptable.
 | a selector or pin name is 403 for a key that lists its target | the check uses the name the client sent, before rewriting | list the name the client sends (the selector or pin), not its target |
 | 2FA codes are rejected and the phone is gone | the authenticator, not llama-swap, holds the secret | use a recovery code; if those are gone, `-reset-admin` |
 | setup is required on every start | the auth database could not be opened, so state is in memory | fix the path or its permissions; the warning in the log says which file failed |
+
+## The auth chain
+
+`auth` is the longer form of `apiKeys`. It is an ordered list of hooks.
+llama-swap runs them in order until one allows the request. If none does,
+the request gets a `401`.
+
+```yaml
+auth:
+  - use: apiKeys
+    settings:
+      keys: ["${env.LLAMA_SWAP_KEY}"]
+```
+
+The hooks:
+
+- `apiKeys`: allows a request whose key is in `settings.keys`.
+- `allow`: allows every request. It must be the last hook. On its own it is
+  the same as setting no auth at all.
+
+`apiKeys: [...]` at the top level means exactly the same as an `auth` list
+with one `apiKeys` hook. You can't set both: config loading fails with
+`apiKeys and auth cannot both be set`. With neither, every request is
+allowed.
+
+With `-config-dir`, `auth` lists from several files are joined in filename
+order. So an `allow` in an early file followed by hooks in a later one fails
+with `must be the last hook`.
+
+Set `logLevel: debug` to see which hook allowed, denied or passed each
+request. Refused requests are logged at info level.
+
+## Basic auth is refused on cross-site requests
+
+When you log in to the UI through the browser's password prompt, the browser
+remembers that Basic login and sends it with every request to llama-swap,
+including ones another web page starts (an image tag or a form post). So that
+another site can't unload models or start generations with your login,
+llama-swap answers `403 forbidden: cross-site request with browser
+credentials` when a Basic-authenticated request is marked cross-site or
+same-site by the browser (`Sec-Fetch-Site`), or, for browsers without that
+header, carries an `Origin` whose host differs from `Host` on a non-GET
+request. A plain link from another site to `/ui/` still works.
+
+Bearer and `x-api-key` credentials are not affected, nor are non-browser
+clients. If a browser app on another origin gets that 403, have it send
+`Authorization: Bearer <key>` instead of relying on the browser's Basic login.
 
 ## Keep the keys out of the file
 

@@ -11,10 +11,13 @@ export interface ModelCapabilities {
   image_to_image?: boolean;
   function_calling?: boolean;
   reranker?: boolean;
+  embeddings?: boolean;
+  decisions?: boolean;
 }
 
 // Input/output modalities a model reports through the /v1/models
-// architecture block. Values are "text", "audio", "image" or "video".
+// architecture block. Values are "text", "audio", "image" or "video"; an
+// output can also be "decisions" for a model that only answers /v1/systemone.
 export interface ModelModalities {
   in: string[];
   out: string[];
@@ -48,6 +51,7 @@ export interface Model {
   strategy?: string;
   targets?: string[];
   spillover?: number;
+  noEvict?: boolean;
 }
 
 // Read-only launch configuration from GET /api/models/launch/{id}.
@@ -121,6 +125,8 @@ export interface TokenMetrics {
   cache_tokens: number;
   draft_tokens: number;
   draft_acc_tokens: number;
+  /** Speculative decoding rounds; only some servers report it (-1 unknown). */
+  draft_rounds: number;
   input_tokens: number;
   output_tokens: number;
   prompt_per_second: number;
@@ -132,11 +138,13 @@ export interface ActivityLogEntry {
   timestamp: string;
   src: string;
   model: string;
+  task?: string;
   req_path: string;
   resp_content_type: string;
   resp_status_code: number;
   tokens: TokenMetrics;
   duration_ms: number;
+  capture_id?: string;
   has_capture: boolean;
   error_msg?: string;
   metadata?: Record<string, string>;
@@ -146,6 +154,26 @@ export interface TailcatStatus {
   enabled: boolean;
   address: string;
   models: string[];
+}
+
+/** Model discovery state for a peer with model rules, from /api/peers. */
+export interface PeerCatalogStatus {
+  peerID: string;
+  source?: "cache" | "live";
+  fetchedAt?: string;
+  lastAttempt?: string;
+  lastError?: string;
+  available: number;
+  models: number;
+  truncated?: number;
+  dropped?: string[];
+}
+
+export interface PeerStatus {
+  id: string;
+  models: number;
+  /** Present only for peers with model rules, which discover models. */
+  catalog?: PeerCatalogStatus;
 }
 
 export interface ActivityPage {
@@ -204,48 +232,37 @@ export interface UIConfig {
   };
 }
 
-export interface NetIOStat {
+/** A device in the /api/performance payload. */
+export interface PerfDevice {
+  id: string;
+  kind: "system" | "cpu" | "net" | "gpu" | string;
+  index: number;
   name: string;
-  bytes_recv: number;
-  bytes_sent: number;
 }
 
-export interface SysStat {
-  timestamp: string;
-  cpu_util_per_core: number[];
-  mem_total_mb: number;
-  mem_used_mb: number;
-  mem_free_mb: number;
-  swap_total_mb: number;
-  swap_used_mb: number;
-  load_avg_1: number;
-  load_avg_5: number;
-  load_avg_15: number;
-  net_io: NetIOStat[];
+/** One metric of one device over time; t is unix ms. */
+export interface PerfSeries {
+  device: string;
+  metric: string;
+  unit: "" | "percent" | "bytes" | "celsius" | "watts" | string;
+  source: string;
+  t: number[];
+  v: number[];
 }
 
-export interface GpuStat {
-  timestamp: string;
-  id: number;
-  name: string;
-  uuid: string;
-  temp_c: number;
-  vram_temp_c: number;
-  gpu_util_pct: number;
-  mem_util_pct: number;
-  mem_used_mb: number;
-  mem_total_mb: number;
-  fan_speed_pct: number;
-  power_draw_w: number;
-}
-
+/** With enabled false (monitoring is off) the other fields are missing. */
 export interface PerformanceResponse {
-  sys_stats: SysStat[];
-  gpu_stats: GpuStat[];
+  enabled: boolean;
+  /** server time, unix ms */
+  now: number;
+  devices: PerfDevice[];
+  series: PerfSeries[];
+  /** monitors paused until a model is loaded (unless disableIdlePause) */
+  waitingForModel?: string[];
 }
 
 export interface APIEventEnvelope {
-  type: "modelStatus" | "logData" | "activity" | "inflight" | "uiConfig" | "profileChanged" | "perfsys" | "perfgpu";
+  type: "modelStatus" | "logData" | "activity" | "inflight" | "uiConfig" | "profileChanged" | "pauseChanged" | "perfsys" | "perfgpu";
   data: string;
 }
 

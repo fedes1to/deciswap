@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/tidwall/gjson"
@@ -383,6 +385,15 @@ func (s *Server) askDecider(ctx context.Context, selector config.SelectorConfig,
 		ModelID:  selector.Settings.Decider,
 		Metadata: make(map[string]string),
 	}))
+
+	// The decider call is internal: the client was authenticated before the
+	// selector ran, but this request bypasses the middleware chain. Give it a
+	// full-access Identity so the model dispatch grant check passes.
+	if auth.FromRequest(req) == nil {
+		id := &auth.Identity{}
+		id.Grants().Set(grant.Root)
+		req = req.WithContext(auth.NewContext(req.Context(), id))
+	}
 
 	s.logs.ProxyLogs.Debugf("selector: decider request model=%s state=%d bytes", selector.Settings.Decider, len(text))
 	rec := newDecisionRecorder()

@@ -11,14 +11,17 @@
   import { Separator } from "$lib/components/ui/separator/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
-  import { Check, ChevronDown } from "@lucide/svelte";
+  import { Check, ChevronDown, FlaskConical, Loader2, Pause, Play } from "@lucide/svelte";
   import {
     activeProfile,
     checkPerformanceEnabled,
     enableAPIEvents,
     helpAgentEnabled,
+    inferencePaused,
     profiles,
+    resumeInference,
     setActiveProfile,
+    pendingProfileSwitch,
   } from "./stores/api";
   import { initScreenWidth, initSystemThemeListener, isDarkMode, themeName, appTitle, connectionState } from "./stores/theme";
   import { adminSession, installAdminSessionGuard, refreshAdminSession } from "./stores/admin";
@@ -94,17 +97,30 @@
     return routeTitles[$currentRoute] ?? "Activity";
   });
 
+  // While inference is paused a banner is fixed across the top of the window.
+  // --banner-h pushes the layout, including the fixed sidebar, down by its
+  // height; it is 0px otherwise.
+  let bannerHeight = $derived($inferencePaused ? "2.25rem" : "0px");
+  let resuming = $state(false);
+
+  async function handleResume(): Promise<void> {
+    resuming = true;
+    try {
+      await resumeInference();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      resuming = false;
+    }
+  }
+
   const noProfileValue = "__none__";
-  let switchingProfile = $state(false);
 
   async function handleProfileChange(value: string): Promise<void> {
-    switchingProfile = true;
     try {
       await setActiveProfile(value === noProfileValue ? null : value);
     } catch (error) {
       console.error(error);
-    } finally {
-      switchingProfile = false;
     }
   }
 
@@ -183,14 +199,40 @@
   <AuthGate />
 {:else}
 <Tooltip.Provider>
+  {#if $inferencePaused}
+    <div
+      role="status"
+      class="bg-warning text-black fixed inset-x-0 top-0 z-30 flex h-9 items-center justify-center gap-2 px-4 text-sm font-medium"
+    >
+      <Pause class="size-4 shrink-0" />
+      <span class="truncate">
+        Inference is paused.<span class="hidden sm:inline">{" "}All inference requests are rejected until you resume.</span>
+      </span>
+      <button
+        type="button"
+        class="ml-1 flex h-6 shrink-0 items-center gap-1 rounded-md border border-black/30 bg-white/80 px-2 text-xs font-medium text-black hover:bg-white disabled:opacity-60"
+        onclick={handleResume}
+        disabled={resuming}
+      >
+        {#if resuming}
+          <Loader2 class="size-3 animate-spin" />
+        {:else}
+          <Play class="size-3" />
+        {/if}
+        Resume
+      </button>
+    </div>
+  {/if}
   <Sidebar.Provider
+    class="pt-(--banner-h)"
+    style="--banner-h: {bannerHeight};"
     open={$sidebarOpen}
     onOpenChange={(v) => sidebarOpen.set(v)}
     width={$sidebarWidth}
     onWidthChange={(w) => sidebarWidth.set(w)}
   >
     <AppSidebar />
-    <Sidebar.Inset class="h-screen min-w-0 overflow-hidden">
+    <Sidebar.Inset class="h-[calc(100vh-var(--banner-h))] min-w-0 overflow-hidden">
       <header
         class="bg-background sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4"
       >
@@ -222,6 +264,21 @@
           <h2 class="hidden truncate pb-0 text-sm font-semibold sm:block">{sectionTitle}</h2>
         {:else}
           <h2 class="truncate pb-0 text-sm font-semibold">{sectionTitle}</h2>
+          {#if $currentRoute === "/performance"}
+            <a
+              href="https://github.com/mostlygeek/llama-swap/discussions/771"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Performance monitoring is experimental. Share feedback in discussion #771."
+              class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400"
+            >
+              <FlaskConical class="size-3.5" aria-label="Experimental" />
+              <!-- icon only on the narrowest screens, so the profile selector fits -->
+              <span class="hidden min-[400px]:inline"
+                >Experimental<span class="hidden sm:inline">, please share feedback</span></span
+              >
+            </a>
+          {/if}
         {/if}
         {#if $profiles.length > 0}
           <div class="ml-auto flex items-center gap-2">
@@ -234,7 +291,7 @@
               <Select.Trigger
                 class="w-40"
                 aria-label="Active profile"
-                disabled={switchingProfile}
+                disabled={$pendingProfileSwitch !== undefined}
               >
                 {$activeProfile ?? "None"}
               </Select.Trigger>
@@ -249,7 +306,7 @@
         {/if}
       </header>
 
-      <main class="min-h-0 flex-1 overflow-auto p-4">
+      <main class="min-h-0 flex-1 overflow-auto p-2 sm:p-4">
         <div class="h-full" class:hidden={$currentRoute !== "/playground"}>
           {#if PlaygroundComponent}
             <PlaygroundComponent />

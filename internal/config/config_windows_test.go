@@ -3,11 +3,8 @@
 package config
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -44,6 +41,9 @@ func TestConfig_SanitizeCommand(t *testing.T) {
 	assert.Nil(t, args)
 }
 
+// Only the Windows specific defaults are checked here; the rest of the
+// defaulting is platform independent and covered by
+// TestConfig_DefaultValuesPosix in the Linux CI.
 func TestConfig_DefaultValuesWindows(t *testing.T) {
 	content := `
 models:
@@ -53,36 +53,10 @@ models:
 
 	config, err := LoadConfigFromReader(strings.NewReader(content))
 	assert.NoError(t, err)
-	assert.Equal(t, 120, config.HealthCheckTimeout)
-	assert.Equal(t, 5800, config.StartPort)
-	assert.Equal(t, "info", config.LogLevel)
-	assert.Equal(t, "", config.LogTimeFormat)
-	assert.Equal(t, DEFAULT_UNLOAD_TIMEOUT, config.UnloadTimeout)
-
-	// Test default group exists
-	defaultGroup, exists := config.Groups["(default)"]
-	assert.True(t, exists, "default group should exist")
-	if assert.NotNil(t, defaultGroup, "default group should not be nil") {
-		assert.Equal(t, true, defaultGroup.Swap)
-		assert.Equal(t, true, defaultGroup.Exclusive)
-		assert.Equal(t, false, defaultGroup.Persistent)
-		assert.Equal(t, []string{"model1"}, defaultGroup.Members)
-	}
 
 	model1, exists := config.Models["model1"]
-	assert.True(t, exists, "model1 should exist")
-	if assert.NotNil(t, model1, "model1 should not be nil") {
-		assert.Equal(t, "path/to/cmd --port 5800", model1.Cmd) // has the port replaced
+	if assert.True(t, exists, "model1 should exist") && assert.NotNil(t, model1) {
 		assert.Equal(t, "taskkill /f /t /pid ${PID}", model1.CmdStop)
-		assert.Equal(t, "http://localhost:5800", model1.Proxy)
-		assert.Equal(t, "/health", model1.CheckEndpoint)
-		assert.Equal(t, []string{}, model1.Aliases)
-		assert.Equal(t, []string{}, model1.Env)
-		assert.Equal(t, 0, model1.UnloadAfter)
-		assert.Equal(t, DEFAULT_UNLOAD_TIMEOUT, model1.UnloadTimeout)
-		assert.Equal(t, false, model1.Unlisted)
-		assert.Equal(t, "", model1.UseModelName)
-		assert.Equal(t, 0, model1.ConcurrencyLimit)
 	}
 
 	// default empty filter exists

@@ -11,6 +11,7 @@ import (
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
@@ -29,7 +30,9 @@ type modelRecord struct {
 	ContextLength       int            `json:"context_length,omitempty"`
 	ContextWindow       int            `json:"context_window,omitempty"`
 	Meta                map[string]any `json:"meta,omitempty"`
-	Status              map[string]any `json:"status"`
+	// Status is the lifecycle state of a process llama-swap manages. Peer
+	// models have none, so it is omitted for them.
+	Status map[string]any `json:"status,omitempty"`
 }
 
 // cappedMetadataKeys are top-level /v1/models fields produced by the
@@ -67,7 +70,7 @@ func renderCapabilities(caps config.ModelCapConfig) (arch map[string]any, capsMa
 	}
 
 	// Build capabilities map only if there's something to put in it.
-	if hasIn || hasOut || caps.Tools || caps.Reranker {
+	if hasIn || hasOut || caps.Tools || caps.Reranker || caps.Embeddings {
 		capsMap = make(map[string]any)
 	}
 
@@ -75,6 +78,9 @@ func renderCapabilities(caps config.ModelCapConfig) (arch map[string]any, capsMa
 		if contains(caps.In, "image") {
 			capsMap["vision"] = true
 		}
+	}
+	if hasOut && contains(caps.Out, "decisions") {
+		capsMap["decisions"] = true
 	}
 	if hasIn && hasOut {
 		if contains(caps.In, "audio") && contains(caps.Out, "text") {
@@ -98,6 +104,10 @@ func renderCapabilities(caps config.ModelCapConfig) (arch map[string]any, capsMa
 
 	if caps.Reranker {
 		capsMap["reranker"] = true
+	}
+
+	if caps.Embeddings {
+		capsMap["embeddings"] = true
 	}
 
 	if caps.Context > 0 {
@@ -186,15 +196,17 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			OwnedBy:     "llama-swap",
 			Name:        strings.TrimSpace(name),
 			Description: strings.TrimSpace(description),
-			Status:      map[string]any{"value": status},
+		}
+		if status != "" {
+			rec.Status = map[string]any{"value": status}
 		}
 		rec.Architecture, rec.Capabilities, rec.SupportedParameters, rec.ContextLength = renderCapabilities(caps)
 		// context_window mirrors context_length for OpenAI-compatible gateways
 		// (e.g. Bifrost) that read the context size from this field name.
 		rec.ContextWindow = rec.ContextLength
-		if !caps.Empty() {
-			metadata = filterCappedMetadata(metadata)
-		}
+		// Custom metadata is nested under meta.llamaswap, so its keys never
+		// collide with the top-level fields rendered from capabilities and is
+		// passed through as configured.
 		llamaSwapMetadata := make(map[string]any, len(metadata)+len(internalMetadata))
 		for key, value := range metadata {
 			llamaSwapMetadata[key] = value
@@ -231,11 +243,19 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		// Resolved once and reused for the aliases, which describe the same
 		// upstream and must not disagree with the model they point at.
 		caps := s.resolveCapabilities(r.Context(), id, mc)
+		upstream := s.localUpstream(r.Context(), id, mc)
+		if upstream != hint.Unknown {
+			internalMetadata["upstream"] = string(upstream)
+		}
 		data = append(data, newRecord(id, mc.Name, mc.Description, mc.Metadata, caps, status, internalMetadata))
 
 		if s.cfg.IncludeAliasesInList {
 			for _, alias := range mc.Aliases {
 				if alias := strings.TrimSpace(alias); alias != "" {
+					aliasMetadata := map[string]any{"type": "alias", "modelID": id}
+					if upstream != hint.Unknown {
+						aliasMetadata["upstream"] = string(upstream)
+					}
 					data = append(data, newRecord(
 						alias,
 						mc.Name,
@@ -243,20 +263,26 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 						mc.Metadata,
 						caps,
 						status,
-						map[string]any{"type": "alias", "modelID": id},
+						aliasMetadata,
 					))
 				}
 			}
 		}
 	}
 
-	for peerID, peer := range s.cfg.Peers {
-		for _, modelID := range peer.Models {
+	for peerID := range s.cfg.Peers {
+		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
 			fqn := config.PeerModelFQN(peerID, modelID)
 			modelIDs[fqn] = struct{}{}
 			if resolvedPeer, resolvedModel, found := s.cfg.ResolvePeerModel(modelID); found &&
 				resolvedPeer == peerID && resolvedModel == modelID {
 				modelIDs[modelID] = struct{}{}
+			}
+			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
+				if rec, ok := peerCatalogRecord(fqn, peerID, modelID, record, created); ok {
+					data = append(data, rec)
+					continue
+				}
 			}
 			data = append(data, newRecord(
 				fqn,
@@ -264,13 +290,16 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				"",
 				nil,
 				config.ModelCapConfig{},
-				"unloaded",
+				"",
 				map[string]any{"type": "peer", "peerID": peerID},
 			))
 		}
 	}
 
 	for selectorID, selector := range s.cfg.Selectors {
+		if !s.cfg.SelectorEnabled(selector) {
+			continue
+		}
 		modelIDs[selectorID] = struct{}{}
 		if selector.Unlisted {
 			continue
@@ -313,6 +342,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				delete(internalMetadata, "decider")
 				delete(internalMetadata, "default")
 			}
+		}
+		if selector.Strategy == config.SelectorStrategyFit {
+			internalMetadata["no_evict"] = selector.Settings.NoEvict
 		}
 		selectorCaps := config.ModelCapConfig{Context: selector.Settings.Context}
 		if selectorCaps.Context == 0 {
@@ -437,11 +469,21 @@ func (d *discardResponseWriter) Header() http.Header {
 
 func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
 
-func (d *discardResponseWriter) WriteHeader(status int) { d.status = status }
+func (d *discardResponseWriter) WriteHeader(status int) {
+	if swaputil.IsInformationalStatus(status) {
+		return
+	}
+	d.status = status
+}
 
 // startPreload fires a background GET / at every model named in
 // Hooks.OnStartup.Preload so they are warm before the first real request.
 // Preload names are already resolved to real model IDs by config loading.
+//
+// The GET / only triggers the swap. Success is judged by whether the model's
+// process reached StateReady, not by the upstream's response: many upstreams
+// (llama-server built without its web UI, kokoro-fastapi, ...) answer "/"
+// with 404 even though they are up and serving.
 func (s *Server) startPreload() {
 	models := s.cfg.Hooks.OnStartup.Preload
 	if len(models) == 0 {
@@ -453,6 +495,10 @@ func (s *Server) startPreload() {
 				s.logs.ProxyLogs.Warnf("preload: model %s is not a local model, skipping", modelID)
 				continue
 			}
+			if s.pause.Paused() {
+				s.logs.ProxyLogs.Infof("preload: inference is paused, skipping model %s", modelID)
+				continue
+			}
 			s.logs.ProxyLogs.Infof("preloading model: %s", modelID)
 
 			req, err := http.NewRequestWithContext(s.shutdownCtx, http.MethodGet, "/", nil)
@@ -461,27 +507,18 @@ func (s *Server) startPreload() {
 			}
 			req = req.WithContext(swaputil.SetContext(req.Context(), swaputil.ReqContextData{Model: modelID, ModelID: modelID, Metadata: make(map[string]string)}))
 
+			// Not through route: preload is internal and carries no
+			// auth.Identity, so the grant check would refuse it.
 			dw := &discardResponseWriter{status: http.StatusOK}
 			s.local.ServeHTTP(dw, req)
 
-			success := dw.status < http.StatusBadRequest
+			success := s.local.RunningModels()[modelID] == process.StateReady
 			if !success {
-				s.logs.ProxyLogs.Errorf("failed to preload model %s: status %d", modelID, dw.status)
+				s.logs.ProxyLogs.Errorf("failed to preload model %s: not ready (status %d)", modelID, dw.status)
 			}
 			event.Emit(swaputil.ModelPreloadedEvent{ModelName: modelID, Success: success})
 		}
 	}()
-}
-
-// handleMetrics serves Prometheus-format performance metrics. Returns 503 when
-// performance monitoring is disabled.
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if s.perf == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("# performance monitor not available\n"))
-		return
-	}
-	s.perf.MetricsHandler().ServeHTTP(w, r)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -580,14 +617,62 @@ func (s *Server) handleUpstream(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 
-	switch {
-	case s.local.Handles(modelID):
-		s.local.ServeHTTP(w, r)
-	case s.peer.Handles(modelID):
-		s.peer.ServeHTTP(w, r)
-	default:
-		swaputil.SendResponse(w, r, http.StatusNotFound, "no router for model "+modelID)
+	s.routePassthrough(w, r, modelID)
+}
+
+// peerCatalogRecord builds the /v1/models entry for a peer model from the
+// peer's own entry, so its name, description, context length, capabilities
+// and metadata carry through. meta.llamaswap is rewritten to describe the
+// model as this instance's peer model. ok is false if the record cannot be
+// read as a model entry.
+func peerCatalogRecord(fqn, peerID, modelID string, record map[string]any, created int64) (modelRecord, bool) {
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return modelRecord{}, false
 	}
+	var rec modelRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return modelRecord{}, false
+	}
+
+	rec.ID = fqn
+	rec.Object = "model"
+	if rec.Created == 0 {
+		rec.Created = created
+	}
+	if rec.OwnedBy == "" {
+		rec.OwnedBy = "llama-swap"
+	}
+	name := strings.TrimSpace(rec.Name)
+	if name == "" {
+		name = modelID
+	}
+	rec.Name = peerID + ": " + name
+	if rec.ContextWindow == 0 {
+		rec.ContextWindow = rec.ContextLength
+	}
+	// The peer's status is a stale snapshot from its last catalog fetch.
+	rec.Status = nil
+
+	// Keep the peer's custom metadata but drop fields that describe the
+	// model in the peer's own namespace.
+	llamaSwap := map[string]any{}
+	if peerMeta, ok := rec.Meta["llamaswap"].(map[string]any); ok {
+		for key, value := range peerMeta {
+			switch key {
+			case "type", "modelID", "peerID", "strategy":
+				continue
+			}
+			llamaSwap[key] = value
+		}
+	}
+	llamaSwap["type"] = "peer"
+	llamaSwap["peerID"] = peerID
+	if rec.Meta == nil {
+		rec.Meta = make(map[string]any)
+	}
+	rec.Meta["llamaswap"] = llamaSwap
+	return rec, true
 }
 
 // handleAPIDecisionRefresh clears routing state for one decision selector.

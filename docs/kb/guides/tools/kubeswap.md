@@ -4,7 +4,7 @@ summary: Use the kubeswap wrapper as cmd/cmdStop so llama-swap starts and stops 
 category: guides
 tags: [kubernetes, kubeswap, deployment, k8s, operator, pod, namespace, pvc, gpu, dra, resourceclaim, multi-backend, sd-server, whisper-server, audiocpp_server]
 config_keys: [models.*.cmd, models.*.cmdStop, models.*.proxy, models.*.checkEndpoint, models.*.capabilities, healthCheckTimeout, unloadTimeout, routing]
-updated: 2026-10-10
+updated: 2026-11-04
 ---
 
 # Running inference servers in Kubernetes with kubeswap
@@ -62,8 +62,8 @@ namespace fails with 403s. The chart's `{{ .Release.Namespace }}`
 placeholder keeps it correct; in a hand-rolled deployment or an existing
 ConfigMap, set the release namespace literally.
 
-One config gotcha: llama-swap substitutes only `${PID}` in `cmdStop` (not
-`${PORT}`), so the model ID and namespace there are literal text.
+`cmdStop` takes the same macros as `cmd`, plus `${PID}`, so `${MODEL_ID}` works
+there. No macro holds the namespace, so it stays literal.
 
 Key flags:
 
@@ -84,8 +84,25 @@ Key flags:
   device.
 - `--service-port name:port` — extra container and Service ports
   (e.g. a metrics port).
-- `--volume pvc:name:/mount[:ro]` and `--volume emptydir:/mount` — model
-  cache, scratch, slot state.
+- `--annotation K=V` — arbitrary annotations on the pod and its
+  Deployment, repeatable (e.g. `prometheus.io/scrape: "true"`); the
+  value may contain `=`. `llama-swap.io/model-id` is reserved — kubeswap
+  uses it to find the objects it manages. Keys in the `kubernetes.io`
+  and `k8s.io` domains are ignored by `--strict` (reserved for
+  Kubernetes, e.g. the rollout controller's
+  `deployment.kubernetes.io/revision`), so an annotation with such a key
+  is applied but never drift-checked.
+- `--service-account name` — run the backend pod under a service account
+  other than the namespace default (e.g. to read Secrets). The name is
+  checked with the API server's object-name rule at flag parse.
+- `--volume pvc:name:/mount[:ro]` and `--volume emptydir:name:/mount[:ro]` — model
+  cache, scratch, slot state. For bounded scratch, use
+  `--volume emptydir:tmp:/tmp:size=128Mi`. For shared memory, use
+  `--volume emptydir:shm:/dev/shm:medium=Memory:size=8Gi`.
+  The size must be positive; omitted options retain default storage and no
+  explicit limit. Disk limits can cause kubelet eviction, while memory-backed
+  files count toward container memory. `--strict` replaces a backend when
+  its emptyDir medium or size changes.
 - `--volume nfs:server/export:/mount[:ro]` — mounts an NFS export straight
   into the pod, with no PersistentVolume, PVC or CSI driver, e.g.
   `--volume nfs:nas.lan/export/models:/models:ro`. The node mounts it, so

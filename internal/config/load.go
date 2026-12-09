@@ -108,7 +108,7 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	config.UI.Activity.SessionID = normalizeHeaderNames(config.UI.Activity.SessionID)
 
 	if config.Store != nil {
-		if err := validateStorePath(config.Store.Path); err != nil {
+		if err := validateStore(config.Store); err != nil {
 			return Config{}, err
 		}
 	}
@@ -131,6 +131,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	config.aliases = make(map[string]string)
 	for modelName, modelConfig := range config.Models {
 		for _, alias := range modelConfig.Aliases {
+			if alias == modelName {
+				return Config{}, fmt.Errorf("model %s alias must not equal its own model ID", modelName)
+			}
 			if _, found := config.aliases[alias]; found {
 				return Config{}, fmt.Errorf("duplicate alias %s found in model: %s", alias, modelName)
 			}
@@ -317,12 +320,15 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		if strings.Contains(apikey, " ") {
 			return Config{}, fmt.Errorf("apiKeys[%d]: api key cannot contain spaces", i)
 		}
-		config.RequiredAPIKeys[i] = apikey
+	}
+	if err := validateAuth(config); err != nil {
+		return Config{}, err
 	}
 
 	if err := ValidatePeerNamespace(config); err != nil {
 		return Config{}, err
 	}
+	config.peerModels = newPeerModels(config)
 
 	if err := validateSelectors(config); err != nil {
 		return Config{}, err
@@ -386,4 +392,19 @@ func normalizeHeaderNames(names []string) []string {
 		normalized = append(normalized, name)
 	}
 	return normalized
+}
+
+// validateStore checks the store section: store.path must be a writable file
+// location, and so must the captures file derived from it when captures are
+// persisted.
+func validateStore(st *Store) error {
+	if err := validateStorePath("store.path", strings.TrimSpace(st.Path)); err != nil {
+		return err
+	}
+	if capturesPath := st.CapturesPath(); capturesPath != "" {
+		if err := validateStorePath("store.persistCaptures", capturesPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }

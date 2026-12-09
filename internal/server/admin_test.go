@@ -38,7 +38,7 @@ type adminTestEnv struct {
 
 func newAdminTestEnv(t *testing.T) *adminTestEnv {
 	t.Helper()
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 

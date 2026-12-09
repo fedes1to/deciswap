@@ -5,12 +5,15 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
@@ -117,6 +120,57 @@ func (s *Server) accessGate(class routeClass) chain.Middleware {
 	}
 }
 
+// CreateAuthMiddleware returns middleware that runs the auth hooks in order.
+// The first hook to allow the request lets it through, carrying that hook's
+// Identity, grants included. A request no hook allows gets a 401, and a hook error a 500.
+//
+// Each hook gets its own Identity, so what a hook that didn't allow the
+// request recorded, grants included, never reaches the handlers.
+//
+// After a hook allows a request with a Basic credential, the cross-site
+// check below still applies: the browser may have attached that credential
+// to a request another site started.
+func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for _, h := range hooks {
+				id := &auth.Identity{}
+				d, err := h.Auth(r, id)
+				if err != nil {
+					logger.Errorf("auth.%s failed on %s %s: %v", h.Name(), r.Method, r.URL.Path, err)
+					swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: auth check failed")
+					return
+				}
+				if d != auth.Allow {
+					logger.Debugf("auth.%s: %s %s %s", h.Name(), d, r.Method, r.URL.Path)
+					continue
+				}
+				logger.Debugf("auth.%s: allow %s %s (credential: %s, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Grants())
+				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
+					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
+				return
+			}
+
+			// The hook chain models API keys only. An admin session or a
+			// scoped key is resolved by principalMiddleware before the mux
+			// runs; admit it with full access rather than refusing it.
+			if p := principalFrom(r.Context()); p.kind != principalNone {
+				id := &auth.Identity{}
+				id.Grants().Set(grant.Root)
+				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
+				return
+			}
+
+			logger.Infof("unauthorized: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+			w.Header().Set("WWW-Authenticate", `Basic realm="llama-swap"`)
+			swaputil.SendResponse(w, r, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
+		})
+	}
+}
+
 // accessDenial returns the status to reject with, or 0 to allow the request.
 // basic adds a WWW-Authenticate Basic challenge to the rejection.
 func (s *Server) accessDenial(class routeClass, r *http.Request) (status int, message string, basic bool) {
@@ -217,6 +271,44 @@ func writeAccessError(w http.ResponseWriter, status int, message string, basic b
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+// isCrossSiteBasicAuth reports a request that carries Basic credentials and
+// that another site started (GHSA-g4gp-qf3f-4x4w). After a user logs in through
+// the browser's Basic-auth prompt, the browser attaches those credentials to
+// every request to this host, including image loads and form posts started by
+// any other web page. CORS keeps that page from reading responses, but the
+// request still runs (unload, pause, a generation).
+//
+// Bearer and x-api-key credentials cannot be attached by another page without
+// a CORS preflight, so they are not affected, nor are non-browser clients,
+// which send neither Sec-Fetch-Site nor Origin.
+func isCrossSiteBasicAuth(r *http.Request) bool {
+	scheme, _, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "basic") {
+		return false
+	}
+
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return false
+	case "cross-site", "same-site":
+		// A link from another site to the UI is fine; it only renders pages.
+		if r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+			(r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+			return false
+		}
+		return true
+	}
+
+	// Browsers without Fetch Metadata: compare Origin with Host on requests
+	// that change state.
+	origin := r.Header.Get("Origin")
+	if origin == "" || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	u, err := url.Parse(origin)
+	return err != nil || !strings.EqualFold(u.Host, r.Host)
 }
 
 // CreateRequestContextMiddleware returns middleware that extracts model and
