@@ -204,14 +204,34 @@ func serveUnixHTTP(srv *http.Server, path, certFile, keyFile string) error {
 	return srv.Serve(listener)
 }
 
+// listenURL formats a listen address as a URL for the startup log. An empty
+// host (the ":8080" default listens on every interface) would print
+// "http://:8080", which is not a valid URL, so it is shown as localhost.
+func listenURL(scheme, addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return scheme + "://" + addr
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
 // runValidate loads the configuration from the given sources and prints a
 // short human-readable result to out. It returns 0 when the config loads
-// without error and 1 otherwise. It does not start the server, detect
+// without error and 1 otherwise. It also builds the auth hooks, as startup
+// does, since a hook such as authFile reads its own file and stops startup
+// when that file is missing or invalid. It does not start the server, detect
 // hardware, or open a listener.
 func runValidate(configPath, configDir string, out io.Writer) int {
 	cfg, err := config.LoadConfigSources(configPath, configDir)
 	if err != nil {
 		fmt.Fprintf(out, "config validation failed: %v\n", err)
+		return 1
+	}
+	if _, err := auth.NewHooks(cfg.EffectiveAuth(), nil); err != nil {
+		fmt.Fprintf(out, "config validation failed: building auth hooks: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(out, "config is valid: %d model(s), %d peer(s)\n", len(cfg.Models), len(cfg.Peers))
@@ -356,10 +376,6 @@ func main() {
 		Ref:    sourcecode.RefForVersion(version),
 	})
 
-	// Shared the same way, so a config reload while inference is paused
-	// keeps it paused (issue #1268).
-	pauseState := server.NewPauseState()
-
 	initialStorePaths := configStorePaths(cfg)
 	initialStore, err := openStore(initialStorePaths)
 	if err != nil {
@@ -397,12 +413,13 @@ func main() {
 		ConfigDir:  *flagConfigDir,
 		Reload:     func() { go reloadIfChanged() },
 	}
-	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, adminDeps, pauseState)
+	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, adminDeps)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
 		initialStore.Close()
 		os.Exit(1)
 	}
+	initialSrv.StartPreload()
 
 	// activeSrv is swapped atomically during hot reload.
 	var activeMu sync.RWMutex
@@ -502,7 +519,7 @@ func main() {
 			}
 		}
 
-		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, adminDeps, pauseState)
+		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, adminDeps)
 		if err != nil {
 			proxyLog.Warnf("failed to build new server during reload: %v", err)
 			if storeChanged {
@@ -539,6 +556,7 @@ func main() {
 				proxyLog.Warnf("error closing old store during reload: %v", err)
 			}
 		}
+		newSrv.StartPreload()
 
 		// Notify UI after a short delay so it can refresh model state.
 		time.AfterFunc(3*time.Second, func() {
@@ -624,10 +642,10 @@ func main() {
 			proxyLog.Infof("llama-swap listening on Unix socket %s (TLS=%t)", socketPath, useTLS)
 			startErr = serveUnixHTTP(httpServer, socketPath, *flagCertFile, *flagKeyFile)
 		case useTLS:
-			proxyLog.Infof("llama-swap listening with TLS on https://%s", listenAddr)
+			proxyLog.Infof("llama-swap listening with TLS on %s", listenURL("https", listenAddr))
 			startErr = httpServer.ListenAndServeTLS(*flagCertFile, *flagKeyFile)
 		default:
-			proxyLog.Infof("llama-swap listening on http://%s", listenAddr)
+			proxyLog.Infof("llama-swap listening on %s", listenURL("http", listenAddr))
 			startErr = httpServer.ListenAndServe()
 		}
 		if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {

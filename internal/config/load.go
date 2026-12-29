@@ -119,6 +119,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		config.Upstream.IgnorePaths = DefaultUpstreamIgnorePaths()
 	}
 
+	if err := config.UI.Session.Validate(); err != nil {
+		return Config{}, fmt.Errorf("ui.session.%w", err)
+	}
+
 	if err := config.Security.CORS.Validate(); err != nil {
 		return Config{}, fmt.Errorf("security.cors: %w", err)
 	}
@@ -133,6 +137,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		for _, alias := range modelConfig.Aliases {
 			if alias == modelName {
 				return Config{}, fmt.Errorf("model %s alias must not equal its own model ID", modelName)
+			}
+			if _, found := config.Models[alias]; found {
+				return Config{}, fmt.Errorf("model %s alias %q conflicts with an existing model ID", modelName, alias)
 			}
 			if _, found := config.aliases[alias]; found {
 				return Config{}, fmt.Errorf("duplicate alias %s found in model: %s", alias, modelName)
@@ -167,6 +174,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			return Config{}, fmt.Errorf("model %s: invalid TTL value %d", modelId, modelConfig.UnloadAfter)
 		}
 
+		if modelConfig.Async.Wait < 0 {
+			return Config{}, fmt.Errorf("model %s: invalid async.wait value %d", modelId, modelConfig.Async.Wait)
+		}
+
 		// set model unloadTimeout to the global value when left at the default
 		if modelConfig.UnloadTimeout < 0 {
 			return Config{}, fmt.Errorf("model %s: invalid unloadTimeout value %d", modelId, modelConfig.UnloadTimeout)
@@ -179,6 +190,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
 		}
 		if err := validateModelCapacity(modelConfig); err != nil {
+			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
+		}
+		if err := modelConfig.Timeouts.Validate(); err != nil {
 			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
 		}
 
@@ -198,6 +212,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			}
 			config.aliases[key] = modelId
 			modelConfig.Aliases = append(modelConfig.Aliases, key)
+		}
+
+		if args, err := modelConfig.SanitizedCommand(); err != nil || args[0] == "" {
+			return Config{}, fmt.Errorf("model %s: cmd must not be empty", modelId)
 		}
 
 		if _, err := url.Parse(modelConfig.Proxy); err != nil {
@@ -250,6 +268,11 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	}
 
 	if config.Matrix != nil {
+		declarations := macroConfig.Matrix
+		if !hasTopLevel {
+			declarations = macroConfig.Routing.Router.Settings.Matrix
+		}
+		config.Matrix.Sets.restoreOrder(declarations)
 		if err := ValidateMatrix(config.Matrix, config.Models); err != nil {
 			return Config{}, fmt.Errorf("matrix: %w", err)
 		}
@@ -265,6 +288,16 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 					return Config{}, fmt.Errorf("duplicate model member %s found in group: %s", member, groupID)
 				}
 				prevSet[member] = true
+
+				// groups are keyed by model ID; an alias member would leave its
+				// model in the default group without an error, and any other
+				// unknown member would stop the group router at startup
+				if _, isModel := config.Models[member]; !isModel {
+					if realName, isAlias := config.RealModelName(member); isAlias {
+						return Config{}, fmt.Errorf("model member %s in group %s is an alias of %s, use the model ID", member, groupID, realName)
+					}
+					return Config{}, fmt.Errorf("model member %s in group %s is not a defined model", member, groupID)
+				}
 
 				if existingGroup, exists := memberUsage[member]; exists {
 					return Config{}, fmt.Errorf("model member %s is used in multiple groups: %s and %s", member, existingGroup, groupID)
@@ -291,10 +324,20 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return Config{}, fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
-	for modelID := range config.Routing.Scheduler.Settings.Fifo.Priority {
-		if _, found := config.RealModelName(modelID); !found {
-			return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+	if priority := config.Routing.Scheduler.Settings.Fifo.Priority; len(priority) > 0 {
+		// the scheduler looks up priorities by model ID, so resolve aliases
+		byID := make(map[string]int, len(priority))
+		for modelID, p := range priority {
+			realID, found := config.RealModelName(modelID)
+			if !found {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+			}
+			if _, dup := byID[realID]; dup {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority lists model %q more than once (by ID or alias)", realID)
+			}
+			byID[realID] = p
 		}
+		config.Routing.Scheduler.Settings.Fifo.Priority = byID
 	}
 
 	// Clean up hooks preload
@@ -322,6 +365,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		}
 	}
 	if err := validateAuth(config); err != nil {
+		return Config{}, err
+	}
+	if err := validateGrantHooks(config); err != nil {
 		return Config{}, err
 	}
 

@@ -367,6 +367,47 @@ models:
 	})
 }
 
+func TestConfig_ModelCapabilities_Reasoning(t *testing.T) {
+	content := `
+models:
+  model1:
+    cmd: path/to/cmd --port ${PORT}
+    capabilities:
+      reasoning: true
+      reasoning_efforts: [low, medium, high]
+  model2:
+    cmd: path/to/cmd --port ${PORT}
+    capabilities:
+      reasoning:
+        supported: true
+        efforts: [low, high]
+`
+	config, err := LoadConfigFromReader(strings.NewReader(content))
+	assert.NoError(t, err)
+	m1 := config.Models["model1"].Capabilities
+	assert.True(t, m1.Reasoning)
+	assert.Equal(t, []string{"low", "medium", "high"}, m1.ReasoningEfforts)
+	m2 := config.Models["model2"].Capabilities
+	assert.True(t, m2.Reasoning)
+	assert.Equal(t, []string{"low", "high"}, m2.ReasoningEfforts)
+}
+
+func TestConfig_ModelCapabilities_ReasoningRejectsPaddedEffort(t *testing.T) {
+	content := `
+models:
+  model1:
+    cmd: path/to/cmd --port ${PORT}
+    capabilities:
+      reasoning: true
+      reasoning_efforts: [" low "]
+`
+	_, err := LoadConfigFromReader(strings.NewReader(content))
+	if err == nil {
+		t.Fatal("expected error for padded reasoning effort")
+	}
+	assert.Contains(t, err.Error(), "capabilities.reasoning_efforts")
+}
+
 func TestConfig_ModelCapabilities_Validate(t *testing.T) {
 	t.Run("valid_modalities", func(t *testing.T) {
 		caps := ModelCapConfig{
@@ -733,4 +774,29 @@ models:
 	assert.Equal(t, []string{"voicea", "voiceb", "voicec"}, caps.Voices)
 	assert.True(t, caps.Empty(), "voices are not advertised in /v1/models")
 	assert.Equal(t, caps.Voices, caps.Merge(ModelCapConfig{Tools: true}).Voices)
+}
+
+func TestConfig_ModelAsyncWait(t *testing.T) {
+	load := func(model string) (int, error) {
+		cfg, err := LoadConfigFromReader(strings.NewReader("models:\n  m:\n    cmd: serve --port ${PORT}\n" + model))
+		return cfg.Models["m"].Async.Wait, err
+	}
+	for name, tc := range map[string]struct {
+		yaml string
+		want int
+	}{
+		"default":       {"", 60},
+		"empty section": {"    async: {}\n", 60},
+		"set":           {"    async:\n      wait: 300\n", 300},
+		"zero":          {"    async:\n      wait: 0\n", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := load(tc.yaml)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err := load("    async:\n      wait: -1\n")
+	assert.ErrorContains(t, err, "invalid async.wait value -1")
 }

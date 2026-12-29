@@ -388,10 +388,15 @@ func (s *Server) askDecider(ctx context.Context, selector config.SelectorConfig,
 
 	// The decider call is internal: the client was authenticated before the
 	// selector ran, but this request bypasses the middleware chain. Give it a
-	// full-access Identity so the model dispatch grant check passes.
-	if auth.FromRequest(req) == nil {
+	// full-access Identity so the model dispatch grant check passes. The
+	// call context derives from the client request, so a scoped key's
+	// Identity would otherwise leak in and fail the decider grant check;
+	// replace it unconditionally.
+	if true {
 		id := &auth.Identity{}
-		id.Grants().Set(grant.Root)
+		for _, g := range grant.FullAccess {
+			id.Grants().Set(g)
+		}
 		req = req.WithContext(auth.NewContext(req.Context(), id))
 	}
 

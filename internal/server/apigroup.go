@@ -9,7 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
@@ -306,19 +308,28 @@ func (s *Server) handleAPIUnloadAll(w http.ResponseWriter, r *http.Request) {
 
 // handleAPIUnloadModel stops a single named local process.
 func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
-	requested := strings.TrimPrefix(r.PathValue("model"), "/")
-	realName, found := s.cfg.RealModelName(requested)
-	if !found {
-		swaputil.SendResponse(w, r, http.StatusNotFound, "model not found")
-		return
-	}
-	if !s.local.Handles(realName) {
-		swaputil.SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
+	realName, ok := s.localModelFromPath(w, r)
+	if !ok {
 		return
 	}
 	s.local.Unload(0, realName)
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))
+}
+
+// localModelFromPath returns the real ID of the local model named by the
+// route's {model...} wildcard. It writes a 404 when it returns false.
+func (s *Server) localModelFromPath(w http.ResponseWriter, r *http.Request) (string, bool) {
+	realName, found := s.cfg.RealModelName(strings.TrimPrefix(r.PathValue("model"), "/"))
+	if !found {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "model not found")
+		return "", false
+	}
+	if !s.local.Handles(realName) {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
+		return "", false
+	}
+	return realName, true
 }
 
 // handleAPIActivity serves paginated activity table rows.
@@ -349,6 +360,65 @@ func (s *Server) handleAPIActivityStats(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(stats)
+}
+
+func activityGraphWindow(r *http.Request) (store.ActivityFilter, time.Duration, error) {
+	var span, bucket time.Duration
+	switch r.URL.Query().Get("window") {
+	case "1h":
+		span, bucket = time.Hour, 5*time.Minute
+	case "12h":
+		span, bucket = 12*time.Hour, 30*time.Minute
+	case "24h":
+		span, bucket = 24*time.Hour, time.Hour
+	case "", "7d":
+		span, bucket = 7*24*time.Hour, 3*time.Hour
+	case "30d":
+		span, bucket = 30*24*time.Hour, 24*time.Hour
+	default:
+		return store.ActivityFilter{}, 0, fmt.Errorf("window must be 1h, 12h, 24h, 7d, or 30d")
+	}
+
+	zone := time.UTC
+	if name := r.URL.Query().Get("timezone"); name != "" {
+		var err error
+		zone, err = time.LoadLocation(name)
+		if err != nil || name == "Local" {
+			return store.ActivityFilter{}, 0, fmt.Errorf("invalid timezone")
+		}
+	}
+	end := time.Now().Truncate(time.Second)
+	return store.ActivityFilter{Start: end.Add(-span), End: end, BucketZone: zone, ModelScope: r.URL.Query()["model"]}, bucket, nil
+}
+
+func (s *Server) handleAPIActivityOverview(w http.ResponseWriter, r *http.Request) {
+	filter, bucket, err := activityGraphWindow(r)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	overview, err := s.store.Activity().Overview(r.Context(), filter, bucket)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to get activity overview")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(overview)
+}
+
+func (s *Server) handleAPIActivityDiagnostics(w http.ResponseWriter, r *http.Request) {
+	filter, bucket, err := activityGraphWindow(r)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	diagnostics, err := s.store.Activity().Diagnostics(r.Context(), filter, bucket)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to get activity diagnostics")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(diagnostics)
 }
 
 func parseActivityLimit(raw string) (int, error) {
@@ -399,6 +469,7 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 		Page:  1,
 	}
 	query.SrcPrefix = r.URL.Query().Get("src_prefix")
+	query.ModelScope = r.URL.Query()["model_scope"]
 
 	// model repeats to filter on several models at once (?model=a&model=b).
 	// A single ?model=x stays a plain exact match.
@@ -578,11 +649,41 @@ func (s *Server) handleAPICapture(w http.ResponseWriter, r *http.Request) {
 	w.Write(jsonBytes)
 }
 
-// handleAPICancelInflight cancels an active model-dispatched request by its
-// inflight ID. Normal request cleanup removes the row and emits the update.
+// handleAPIDeleteCapture deletes a capture by ID. It is idempotent: deleting
+// a capture that was already pruned or deleted still returns 204.
+func (s *Server) handleAPIDeleteCapture(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !store.ValidCaptureID(id) {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid capture ID")
+		return
+	}
+
+	enabled, err := s.metrics.deleteCaptureByID(id)
+	if err != nil {
+		s.logs.ProxyLogs.Warnf("failed to delete capture %s: %v", id, err)
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to delete capture")
+		return
+	}
+	if !enabled {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "captures are disabled")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAPICancelInflight cancels an active model-dispatched request or
+// background job by its inflight ID. Normal cleanup removes the row and emits
+// the update.
 func (s *Server) handleAPICancelInflight(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if id == "" || !s.inflight.Cancel(id) {
+	if jobID, ok := s.inflight.JobID(id); ok {
+		if task, ok := s.tasks.Lookup(jobID); ok {
+			if err := task.Cancel(r.Context()); err != nil {
+				swaputil.SendResponse(w, r, http.StatusBadGateway, fmt.Sprintf("cancelling job %s: %v", jobID, err))
+				return
+			}
+		}
+	} else if !s.inflight.Cancel(id) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "inflight request not found")
 		return
 	}
@@ -633,7 +734,7 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 	// internal/event already has a 50K event buffer
 	// a 1K message buffer should be enough, watch the logs for the warning that the sendBuffer is full
 	sendBuffer := make(chan messageEnvelope, 1024)
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := uiSessionStreamContext(r)
 	defer cancel()
 
 	// Dropped messages are counted and reported at most once per interval.
@@ -676,7 +777,7 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-s.shutdownCtx.Done():
 			return
@@ -696,7 +797,14 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, name string, s
 // Events. Log data has its own stream, handleAPILogEvents.
 func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 	s.serveSSE(w, r, "handleAPIEvents", func(send func(messageEnvelope)) func() {
+		// Events arrive on their own goroutines, alongside the initial payload.
+		// Reading a state and queueing it under one lock keeps an older
+		// snapshot from being queued after a newer one.
+		var snapshotMu sync.Mutex
+
 		sendModels := func() {
+			snapshotMu.Lock()
+			defer snapshotMu.Unlock()
 			if data, err := json.Marshal(s.modelStatus()); err == nil {
 				send(messageEnvelope{Type: msgTypeModelStatus, Data: string(data)})
 			}
@@ -725,13 +833,22 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sendProfile := func() {
+			snapshotMu.Lock()
+			defer snapshotMu.Unlock()
 			if j, err := json.Marshal(map[string]any{"active": nullableProfile(s.ActiveProfile())}); err == nil {
 				send(messageEnvelope{Type: msgTypeProfile, Data: string(j)})
 			}
 		}
 
 		sendPause := func() {
-			if j, err := json.Marshal(map[string]bool{"paused": s.pause.Paused()}); err == nil {
+			snapshotMu.Lock()
+			defer snapshotMu.Unlock()
+			locks, err := s.locks.Snapshot()
+			if err != nil {
+				s.logs.ProxyLogs.Errorf("sending pause state: %v", err)
+				return
+			}
+			if j, err := json.Marshal(locks); err == nil {
 				send(messageEnvelope{Type: msgTypePause, Data: string(j)})
 			}
 		}

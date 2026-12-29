@@ -80,6 +80,7 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - `v1/realtime` - websocket, model from the `?model={model_id}` query parameter or the first `session.update` event
   - `v1/images/generations`
   - `v1/images/edits`
+  - `v1/videos` - a model is not swapped out while it has a video job ([#1523](https://github.com/mostlygeek/llama-swap/issues/1523))
 - ✅ Anthropic API supported endpoints:
   - `v1/messages`
   - `v1/messages/count_tokens`
@@ -89,10 +90,17 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - `/completion` - for completion endpoint
   - `/models` - list available models. same behavior as `v1/models`
   - `/props` - requires `?model={model_id}` query parameter to be provided. The autoload parameter is not supported and will be ignored.
-- ✅ SDAPI via [stable-diffusion.cpp's server](https://github.com/leejet/stable-diffusion.cpp/tree/master/examples/server)
+- ✅ Stable Diffusion WebUI API (SDAPI)
   - `/sdapi/v1/txt2img`
   - `/sdapi/v1/img2img`
-  - `/sdapi/v1/loras` - requires `model` in request body to fetch the correct loras
+  - `/sdapi/v1/loras?model={model_id}` - list LoRAs for the selected model
+- ✅ Native [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/tree/master/examples/server) API (SD.cpp)
+  - `POST /sdcpp/v1/img_gen` - create an image job
+  - `POST /sdcpp/v1/vid_gen` - create a video job ([#1551](https://github.com/mostlygeek/llama-swap/issues/1551))
+  - `GET /sdcpp/v1/jobs/{id}` - get progress, previews and the completed result
+  - `POST /sdcpp/v1/jobs/{id}/cancel` - request cancellation
+  - `GET /sdcpp/v1/capabilities?model={model_id}` - get supported options and defaults
+  - Set `model` in the JSON body when creating a job. llama-swap keeps the model loaded while the job runs. In the Playground, select **SD.cpp** in Images or Videos for [settings and live previews](docs/kb/guides/api-integration/v1-videos.md).
 - ✅ [audio.cpp](https://github.com/0xShug0/audio.cpp) supported [extra endpoints](https://github.com/0xShug0/audio.cpp/blob/main/app/server/README.md#post-v1tasksrun)
   - `/audioapi/v1/tasks/run`
 - ✅ `/audiocpp/` - audio.cpp UI endpoint, served by the `audiocpp_auto` model ([#1221](https://github.com/mostlygeek/llama-swap/issues/1221))
@@ -105,6 +113,7 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - `POST /api/models/unload/:model_id` - unload a specific model
   - `POST /api/models/pause` - unload all models and reject inference requests until resumed ([#1268](https://github.com/mostlygeek/llama-swap/issues/1268))
   - `POST /api/models/resume` - accept inference requests again
+  - `POST /api/models/pause/:model_id`, `POST /api/models/resume/:model_id` - pause or resume a specific model
   - `GET /api/profiles` - list configured profiles and the active selection
   - `PUT /api/profiles/active` - activate a profile or select none
   - `/logs` - remote log monitoring
@@ -129,25 +138,19 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
 
 ### Web UI
 
-llama-swap includes a real time web interface with a playground for testing out all sorts of local models:
+One binary and one config file give you a web interface at `/ui/`. Swap compatible inference servers on demand, try models in Playground, inspect request metrics and captures, and route requests with profiles, selectors, and peers.
 
-<img width="1094" height="667" alt="image" src="https://github.com/user-attachments/assets/a79b3cea-5ee1-45f1-8db9-5f5331690e64" />
+<details open>
+<summary>2 minute animated UI tour</summary>
 
-View detailed token metrics:
+<a href="#installation">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/ui-tour-still.svg">
+    <img src="docs/assets/ui-tour.svg" alt="llama-swap in 2 minutes: easy to deploy, works with any local AI server, metrics and captures, Playground, and install">
+  </picture>
+</a>
 
-<img width="1090" height="672" alt="image" src="https://github.com/user-attachments/assets/145f4ece-af2f-4a45-a3c1-45ae5d3c7e7f" />
-
-Inspect request and responses:
-
-<img width="1078" height="668" alt="image" src="https://github.com/user-attachments/assets/947cda4f-9aa1-4fa5-a550-5c469968c1d9" />
-
-Manually load and unload models:
-
-<img width="1088" height="659" alt="image" src="https://github.com/user-attachments/assets/b6b850f3-c5b0-4c14-ba90-be2de25b51c7" />
-
-Real time log streaming:
-
-<img width="1087" height="668" alt="image" src="https://github.com/user-attachments/assets/9bb0c362-862c-4e68-820c-4c977fc9de4e" />
+</details>
 
 ## Installation
 
@@ -164,7 +167,10 @@ llama-swap can be installed in multiple ways
 
 Two types of container images are built nightly for llama-swap:
 
-1. A unified container with llama-server, ik-llama-server, stable-diffusion.cpp, whisper.cpp, audio.cpp and llama-swap all built from source. Available for CUDA 12, CUDA 13 and Vulkan. This one is recommended for use.
+1. A unified container with llama-server, stable-diffusion.cpp, whisper.cpp,
+   audio.cpp and llama-swap all built from source. Available for CUDA 12, CUDA
+   13 and Vulkan. This one is recommended for use. `ik-llama-server` is
+   temporarily disabled.
 2. A legacy image, which is llama.cpp's own `llama-server` container with llama-swap copied in. It carries only what that base image ships, so no image generation, speech or ik-llama-server.
 
 #### Unified container (Recommended)

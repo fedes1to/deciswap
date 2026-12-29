@@ -23,6 +23,9 @@ type Store interface {
 	// records.
 	Auth() AuthRepository
 
+	// KeyValue returns the repository for persistent JSON values.
+	KeyValue() KeyValueRepository
+
 	// Captures returns the repository for request/response captures.
 	Captures() CaptureRepository
 
@@ -47,6 +50,12 @@ type ActivityRepository interface {
 
 	// Stats aggregates totals and speed histograms over the matching entries.
 	Stats(ctx context.Context, query ActivityStatsQuery) (ActivityStats, error)
+
+	// Overview groups activity over a bounded time window by bucket and model.
+	Overview(ctx context.Context, filter ActivityFilter, bucket time.Duration) (ActivityOverview, error)
+
+	// Diagnostics summarizes performance and reporting coverage for the same window.
+	Diagnostics(ctx context.Context, filter ActivityFilter, bucket time.Duration) (ActivityDiagnostics, error)
 
 	// Prune deletes all but the newest maxRows entries. A maxRows of zero or
 	// less is a no-op.

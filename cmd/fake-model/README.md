@@ -42,6 +42,8 @@ go build -o fake-model ./cmd/fake-model
 | `-draft-tokens` | `0` | speculative-decoding draft tokens (Drafted column; 0 omits it) |
 | `-draft-accepted` | `0` | speculative-decoding accepted draft tokens (Draft Accepted column) |
 | `-load` | `0s` | simulated load time, e.g. `2s`, `500ms`. `/health` returns 503 until it passes |
+| `-video-time` | `10s` | how long each video job takes to generate |
+| `-video-fail` | `false` | make every video job end as `failed` |
 
 Endpoints:
 
@@ -51,7 +53,11 @@ Endpoints:
   the usage/timings, then `data: [DONE]`), otherwise waits
   `(prompt-tokens - cache-tokens) / prefill-tps + tokens / tps` seconds and returns one JSON
   response. A request that arrives while the server is still loading waits
-  until it is ready. Every other path returns 404.
+  until it is ready.
+- `/v1/videos`: the OpenAI style video API, see below.
+- `/sdcpp/v1/`: the video API of stable-diffusion.cpp's `sd-server`, see below.
+
+Every other path returns 404.
 
 Every reply includes an OpenAI-style `usage` object (`prompt_tokens`,
 `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens`
@@ -65,6 +71,46 @@ are consistent with one another, as a real backend's would be.
 curl localhost:9898/v1/chat/completions \
   -d '{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
+
+## Videos
+
+`POST /v1/videos` returns a queued job right away, which makes it useful for
+testing how llama-swap treats work that continues in the background. Jobs run
+one at a time for `-video-time` each. The result is always the same tiny clip.
+
+```bash
+curl localhost:9898/v1/videos -d '{"prompt":"a red ball"}'  # note the id
+curl localhost:9898/v1/videos/<id>                          # status and progress
+curl localhost:9898/v1/videos/<id>/content -o video.mp4     # once completed
+curl -X DELETE localhost:9898/v1/videos/<id>                # cancel or delete
+```
+
+`GET /v1/videos` lists the jobs. Jobs are kept in memory, so they are lost when
+fake-model stops, as with a real server that is swapped out. The responses follow
+the captures in `testdata/videos`.
+
+### sd-server
+
+`POST /sdcpp/v1/vid_gen` creates a job as `sd-server` does. Its progress has
+sampling steps and then a decoding stage, and setting `preview` adds a preview
+image. The completed job has the video in `result.b64_json`.
+
+```bash
+curl localhost:9898/sdcpp/v1/vid_gen -d '{"prompt":"a red ball","preview":"proj"}'
+curl localhost:9898/sdcpp/v1/jobs/<id>
+curl -X POST localhost:9898/sdcpp/v1/jobs/<id>/cancel
+curl localhost:9898/sdcpp/v1/capabilities
+```
+
+Each request is logged, with long strings such as images cut short, to check
+which settings a client sent. Only the steps, frames, fps and `preview` have an
+effect. As with `sd-server`, a request with a model name in `model` is refused.
+Unlike `sd-server`, requests from any host name are accepted. Video jobs only
+support MP4 output.
+
+`POST /sdcpp/v1/img_gen` simulates image generation with progress and returns
+one synthetic PNG per batch item in `result.images`. Set `batch_count` to 1–8
+(default 1). PNG is the only image output format.
 
 ## Usage in llama-swap
 

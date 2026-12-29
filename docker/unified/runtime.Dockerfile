@@ -96,7 +96,7 @@ COPY --from=cuda-stubs /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/li
 
 # ──
 
-FROM ubuntu:24.04 AS runtime-vulkan
+FROM ubuntu:26.04 AS runtime-vulkan
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/usr/local/bin:${PATH}"
@@ -108,7 +108,7 @@ RUN for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=5 update --error-on=any &
     libgomp1 libvulkan1 mesa-vulkan-drivers \
     rocm-smi \
     python3 curl ca-certificates \
-    libavcodec60 libavformat60 libavutil58 libswresample4 \
+    libavcodec62 libavformat62 libavutil60 libswresample6 \
     ffmpeg libmp3lame0 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -210,14 +210,16 @@ RUN sed -i "s/__BACKEND__/${BACKEND}/" /etc/llama-swap/audiocpp-server.example.j
 RUN echo "llama.cpp: ${LLAMA_COMMIT_HASH}" > /versions.txt && \
     echo "whisper.cpp: ${WHISPER_COMMIT_HASH}" >> /versions.txt && \
     echo "stable-diffusion.cpp: ${SD_COMMIT_HASH}" >> /versions.txt && \
-    echo "ik_llama.cpp: ${IK_LLAMA_COMMIT_HASH}" >> /versions.txt && \
+    if [ -n "${IK_LLAMA_COMMIT_HASH}" ]; then \
+      echo "ik_llama.cpp: ${IK_LLAMA_COMMIT_HASH}" >> /versions.txt; \
+    fi && \
     echo "audio.cpp: ${AUDIO_COMMIT_HASH}" >> /versions.txt && \
     echo "llama-swap: $(cat /tmp/llama-swap-version)" >> /versions.txt && \
     echo "backend: ${VARIANT}" >> /versions.txt && \
     if [ "${BACKEND}" = "cuda" ]; then \
       echo "cuda_version: ${CUDA_VERSION}" >> /versions.txt; \
       echo "cuda_architectures: ${CMAKE_CUDA_ARCHITECTURES}" >> /versions.txt; \
-      if [ -n "${IK_CUDA_ARCHITECTURES}" ]; then \
+      if [ -n "${IK_LLAMA_COMMIT_HASH}" ] && [ -n "${IK_CUDA_ARCHITECTURES}" ]; then \
         echo "ik_llama_cuda_architectures: ${IK_CUDA_ARCHITECTURES}" >> /versions.txt; \
       fi; \
     fi && \

@@ -1,15 +1,17 @@
 import { get } from "svelte/store";
 import { persistentStore } from "./persistent";
 
-export type PlaygroundTab = "chat" | "images" | "speech" | "audio" | "realtime" | "rerank" | "concurrency";
+export type PlaygroundTab = "chat" | "images" | "videos" | "speech" | "audio" | "realtime" | "rerank" | "embeddings" | "concurrency";
 
 export const playgroundTabs: { id: PlaygroundTab; label: string }[] = [
   { id: "chat", label: "Chat" },
   { id: "images", label: "Images" },
+  { id: "videos", label: "Videos" },
   { id: "speech", label: "Speech" },
   { id: "audio", label: "Transcription" },
   { id: "realtime", label: "Realtime" },
   { id: "rerank", label: "Rerank" },
+  { id: "embeddings", label: "Embeddings" },
   { id: "concurrency", label: "Load Test" },
 ];
 

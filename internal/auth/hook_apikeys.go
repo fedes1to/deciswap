@@ -15,7 +15,7 @@ type hookAPIKeys struct {
 	keys keySet
 }
 
-func newHookAPIKeys(s config.AuthHookSettings) (authorizer, error) {
+func newHookAPIKeys(s config.AuthHookSettings, _ Logger) (authorizer, error) {
 	settings := s.(*config.AuthAPIKeysSettings)
 	return hookAPIKeys{keys: keySet(settings.Keys)}, nil
 }
@@ -23,7 +23,9 @@ func newHookAPIKeys(s config.AuthHookSettings) (authorizer, error) {
 func (h hookAPIKeys) Auth(r *http.Request, id *Identity) (Decision, error) {
 	d := h.keys.check(r, id)
 	if d == Allow {
-		id.Grants().Set(grant.Root)
+		for _, g := range grant.FullAccess {
+			id.Grants().Set(g)
+		}
 	}
 	return d, nil
 }

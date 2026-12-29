@@ -129,6 +129,12 @@ export interface TokenMetrics {
   draft_rounds: number;
   input_tokens: number;
   output_tokens: number;
+  /** Server-reported phase durations in ms (-1 unknown). */
+  prompt_ms: number;
+  decode_ms: number;
+  /** Server-side queue wait and KV-cache restore in ms (gufo only, -1 unknown). */
+  queue_ms: number;
+  cache_restore_ms: number;
   prompt_per_second: number;
   tokens_per_second: number;
 }
@@ -200,6 +206,15 @@ export interface LogData {
   data: string;
 }
 
+/** Work that continues after its request was answered, e.g. /v1/videos. */
+export interface InflightJob {
+  id: string;
+  /** "completed" jobs keep their model until the result is downloaded. */
+  state: "queued" | "running" | "completed" | (string & {});
+  /** Percentage, absent when the server does not report one. */
+  progress?: number;
+}
+
 export interface InflightRequestEntry {
   id: string;
   timestamp: string;
@@ -213,6 +228,8 @@ export interface InflightRequestEntry {
   elapsed_ms: number;
   client_received_at_ms?: number;
   metadata?: Record<string, string>;
+  /** Set when the entry is a background job rather than an open request. */
+  job?: InflightJob;
 }
 
 export interface InFlightStats {
@@ -266,23 +283,76 @@ export interface APIEventEnvelope {
   data: string;
 }
 
-export interface HistogramData {
-  bins: number[];
-  min: number;
-  max: number;
-  binSize: number;
-  p99: number;
-  p95: number;
-  p50: number;
+export type ActivityWindow = "1h" | "12h" | "24h" | "7d" | "30d";
+
+export interface ActivityUsage {
+  requests: number;
+  http_errors: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_tokens: number;
+  timed_input_tokens: number;
+  timed_output_tokens: number;
+  prompt_ms: number;
+  decode_ms: number;
 }
 
-export interface ActivityStatsData {
-  total_requests: number;
-  total_input_tokens: number;
-  total_output_tokens: number;
-  total_cache_tokens: number;
-  prompt_histogram: HistogramData | null;
-  gen_histogram: HistogramData | null;
+export interface RecordedActivityModel {
+  id: string;
+  peer_id?: string;
+}
+
+export interface ActivityOverview {
+  start: number;
+  end: number;
+  bucket_seconds: number;
+  buckets: (ActivityUsage & { start: number })[];
+  hourly_tokens?: (ActivityUsage & { start: number })[];
+  models: (ActivityUsage & { model: string })[];
+  recorded_models: RecordedActivityModel[];
+}
+
+export interface ActivityTokenRatio {
+  numerator: number;
+  denominator: number;
+}
+
+export interface ActivityLatency {
+  samples: number;
+  p50_ms: number;
+  p95_ms: number;
+}
+
+export interface ActivityDiagnosticValues {
+  cache: ActivityTokenRatio;
+  draft: ActivityTokenRatio;
+  reasoning: ActivityTokenRatio;
+  latency: ActivityLatency | null;
+}
+
+export interface ActivitySpeed {
+  samples: number;
+  p10: number;
+  p50: number;
+  p90: number;
+}
+
+export interface ActivityStatusGroup {
+  label: string;
+  requests: number;
+  errors: Record<string, number>;
+}
+
+export interface ActivityDiagnostics {
+  start: number;
+  end: number;
+  bucket_seconds: number;
+  buckets: (ActivityDiagnosticValues & { start: number })[];
+  models: (ActivityDiagnosticValues & { model: string })[];
+  prompt_sizes: { min_tokens: number; prefill: ActivitySpeed; decode: ActivitySpeed }[];
+  routes: ActivityStatusGroup[];
+  tasks: ActivityStatusGroup[];
+  recorded_models: RecordedActivityModel[];
 }
 
 export interface VersionInfo {
@@ -522,8 +592,30 @@ export interface ImageGenerationResponse {
   }>;
 }
 
+export interface VideoGenerationRequest {
+  model: string;
+  prompt: string;
+  size?: string;
+  /** A number of seconds, as a string. */
+  seconds?: string;
+}
+
+export type VideoApiMode = "openai" | "sdcpp";
+
+/** An OpenAI video or SD.cpp image or video job. */
+export interface GenerationJob {
+  id: string;
+  status: "queued" | "in_progress" | "completed" | "failed" | (string & {});
+  progress?: number;
+  /** What the server is doing, when it says so. */
+  stage?: string;
+  /** The URL of a preview while the job is running. */
+  preview?: string;
+  error?: { code?: string; message?: string } | null;
+}
+
 // SDAPI types (stable-diffusion.cpp)
-export type ImageApiMode = "openai" | "sdapi";
+export type ImageApiMode = "openai" | "sdapi" | "sdcpp";
 
 export interface SdApiLora {
   name: string;

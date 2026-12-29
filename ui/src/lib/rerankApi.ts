@@ -1,5 +1,5 @@
 import { playgroundSessionHeaders } from "./playgroundSession";
-import { apiUrl } from "./apiPath";
+import { apiFetch } from "./uiAuth";
 import { csrfHeaders } from "./csrf";
 
 export interface RerankResult {
@@ -20,7 +20,7 @@ export async function rerank(
   documents: string[],
   signal: AbortSignal
 ): Promise<RerankResponse> {
-  const response = await fetch(apiUrl("/v1/rerank"), {
+  const response = await apiFetch("/v1/rerank", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...csrfHeaders, ...playgroundSessionHeaders },
     body: JSON.stringify({ model, query, documents }),

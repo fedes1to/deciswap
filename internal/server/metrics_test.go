@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hint"
@@ -110,6 +112,57 @@ func TestServer_MetricsMiddleware_OMLX(t *testing.T) {
 			entry := entries[0]
 			if entry.Model != "m" || entry.Tokens.InputTokens != 56 || entry.Tokens.OutputTokens != 8 || entry.Tokens.PromptPerSecond != 63.74 || entry.Tokens.TokensPerSecond != 66.38 {
 				t.Fatalf("recorded activity = %+v", entry)
+			}
+		})
+	}
+}
+
+// TestServer_MetricsMiddleware_AcceptEncoding checks the middleware deletes
+// Accept-Encoding when filtering leaves nothing supported, instead of
+// forwarding an empty value that the transport duplicates with its own gzip.
+// See #1546.
+func TestServer_MetricsMiddleware_AcceptEncoding(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string // empty means the client sent no header
+		want []string
+	}{
+		{"identity only is deleted", "identity", nil},
+		{"br only is deleted", "br", nil},
+		{"identity and br are deleted", "identity, br", nil},
+		{"gzip survives filtering", "gzip, br", []string{"gzip"}},
+		{"gzip alone is kept", "gzip", []string{"gzip"}},
+		{"no header stays absent", "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+			cfg := config.Config{Models: map[string]config.ModelConfig{"m": {}}}
+			var got []string
+			handler := chain.New(CreateMetricsMiddleware(mm, cfg)).ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Values("Accept-Encoding")
+				if _, ok := r.Header["Accept-Encoding"]; !ok {
+					got = nil
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"usage":{}}`)
+			})
+			r := chatRequest("m")
+			if tt.in != "" {
+				r.Header.Set("Accept-Encoding", tt.in)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("response = %d, want 200", w.Code)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("downstream Accept-Encoding = %q, want %q", got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Fatalf("downstream Accept-Encoding = %q, want %q", got, tt.want)
+				}
 			}
 		})
 	}
@@ -583,4 +636,46 @@ func TestMetricsMonitor_RecordWithoutHint(t *testing.T) {
 	assert.Equal(t, "chat", entries[0].Task)
 	assert.Empty(t, entries[0].Route)
 	assert.Empty(t, entries[0].PeerID)
+}
+
+func TestMetricsMonitor_NoCaptureHeaderFlag(t *testing.T) {
+	record := func(header string, grants ...grant.Grant) ActivityLogEntry {
+		mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 5)
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		if header != "" {
+			r.Header.Set("X-Llama-Swap-No-Capture", header)
+		}
+		id := &auth.Identity{}
+		for _, g := range grants {
+			id.Grants().Set(g)
+		}
+		r = r.WithContext(auth.NewContext(r.Context(), id))
+
+		copier := newBodyCopier(httptest.NewRecorder())
+		copier.Header().Set("Content-Type", "application/json")
+		copier.WriteHeader(http.StatusOK)
+		copier.Write([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+		mm.record("m", hint.TaskChat, r, copier, captureAll, []byte(`{}`), nil)
+		entries := metricsEntries(t, mm)
+		if len(entries) != 1 {
+			t.Fatalf("want 1 entry, got %d", len(entries))
+		}
+		return entries[0]
+	}
+
+	if e := record("1", grant.AllowHeaderFlag("no-capture")); e.HasCapture {
+		t.Error("granted no-capture flag still stored a capture")
+	}
+	if e := record("1"); !e.HasCapture {
+		t.Error("no-capture flag without the grant must be ignored")
+	}
+	if e := record("false", grant.AllowHeaderFlag("no-capture")); !e.HasCapture {
+		t.Error("no-capture: false must still capture")
+	}
+	if e := record("", grant.SkipCapture); e.HasCapture {
+		t.Error("skipCapture grant still stored a capture")
+	}
+	if e := record("", grant.FullAccess...); !e.HasCapture {
+		t.Error("full access must not include skipCapture")
+	}
 }

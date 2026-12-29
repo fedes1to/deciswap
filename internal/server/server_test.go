@@ -18,10 +18,12 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
+	"github.com/mostlygeek/llama-swap/internal/lock"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/mcptools"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/server/async"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/store/sqlite"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
@@ -99,7 +101,7 @@ func (s *stubRouter) Unload(timeout time.Duration, models ...string) {
 		s.onUnload()
 	}
 }
-func (s *stubRouter) SetStartGate(func() error) {}
+func (s *stubRouter) SetStartGate(func(string) error) {}
 func (s *stubRouter) ProcessLogger(modelID string) (*logmon.Monitor, bool) {
 	if s.loggers != nil {
 		if lg, ok := s.loggers[modelID]; ok {
@@ -119,7 +121,7 @@ func newTestServer(local router.LocalRouter, peer router.PeerRouter) *Server {
 // mustAuthHooks builds cfg's auth chain the way New does, for tests that
 // assemble a Server by hand.
 func mustAuthHooks(cfg config.Config) []auth.Hook {
-	hooks, err := auth.NewHooks(cfg.EffectiveAuth())
+	hooks, err := auth.NewHooks(cfg.EffectiveAuth(), nil)
 	if err != nil {
 		panic(err)
 	}
@@ -137,6 +139,7 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 	s := &Server{
 		cfg:          cfg,
 		authHooks:    mustAuthHooks(cfg),
+		uiSessions:   newUISessions(cfg.UI.Session),
 		logs:         logs,
 		inflight:     newInflightTracker(),
 		metrics:      newMetricsMonitor(proxylog, 0, 0, st),
@@ -147,9 +150,10 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 		deciderCalls: newDeciderInflight(),
 		local:        local,
 		peer:         peer,
+		tasks:        async.NewTracker(proxylog),
 		shutdownCtx:  ctx,
 		shutdownFn:   cancel,
-		pause:        NewPauseState(),
+		locks:        lock.New(st.KeyValue()),
 	}
 	s.routes()
 	return s
@@ -230,7 +234,7 @@ func TestServer_New_GroupConfig(t *testing.T) {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{}, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{})
 	if err != nil {
 		t.Fatalf("New (group): %v", err)
 	}
@@ -260,7 +264,7 @@ func TestServer_New_MatrixConfig(t *testing.T) {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{}, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{})
 	if err != nil {
 		t.Fatalf("New (matrix): %v", err)
 	}
@@ -544,7 +548,7 @@ func TestServer_Preload(t *testing.T) {
 			cancel := event.On(func(e swaputil.ModelPreloadedEvent) { got <- e })
 			defer cancel()
 
-			s.startPreload()
+			s.StartPreload()
 
 			select {
 			case e := <-got:
@@ -571,7 +575,7 @@ func TestServer_New_OnStartupProfile(t *testing.T) {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{}, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, AdminDeps{})
 	if err != nil {
 		t.Fatalf("New (startup profile): %v", err)
 	}

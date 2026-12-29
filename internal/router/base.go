@@ -64,10 +64,13 @@ type baseRouter struct {
 
 	runDone chan struct{}
 
-	// startGate, when set, is called before every swap. A non-nil error
-	// refuses the swap: nothing is stopped or started and the swap's waiters
-	// get the error. See SetStartGate.
-	startGate atomic.Pointer[func() error]
+	// late has the *lateRequests of each model, see lateRequests.
+	late sync.Map
+
+	// startGate, when set, is called before every swap with the target model
+	// ID. A non-nil error refuses the swap: nothing is stopped or started and
+	// the swap's waiters get the error. See SetStartGate.
+	startGate atomic.Pointer[func(string) error]
 
 	// testProcessed, when non-nil, receives one event after each handlerReq
 	// or swapDone has been fully processed by run(). Tests use it to wait
@@ -188,11 +191,11 @@ func (b *baseRouter) ModelState(modelID string) (process.ProcessState, bool) {
 }
 
 // SetStartGate installs a check that runs before every swap; a nil gate
-// removes it. Swaps are the only way the router starts a process, so a gate
-// that returns an error keeps every model stopped. A swap whose gate check
+// removes it. Swaps are the only way the router starts a process, so a model
+// the gate returns an error for stays stopped. A swap whose gate check
 // passed before the gate started refusing is cancelled by the next Unload,
 // which joins active swaps before stopping processes.
-func (b *baseRouter) SetStartGate(gate func() error) {
+func (b *baseRouter) SetStartGate(gate func(modelID string) error) {
 	if gate == nil {
 		b.startGate.Store(nil)
 		return
@@ -207,7 +210,7 @@ func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string
 	go func() {
 		defer close(done)
 		if gate := b.startGate.Load(); gate != nil {
-			if err := (*gate)(); err != nil {
+			if err := (*gate)(modelID); err != nil {
 				b.reportSwapDone(ctx, modelID, generation, err)
 				return
 			}
@@ -267,15 +270,22 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
 // The select on shutdownCtx.Done() is a release valve: if the router is
 // already shutting down, nobody is reading serveDoneCh, so we drop the
 // notification rather than blocking the HTTP goroutine forever.
+//
+// A request with a Lease sends the event when its lease ends instead.
 func (b *baseRouter) trackedServe(modelID string, p process.Process) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		setLocalHint(r, p)
-		defer func() {
+		done := func() {
 			select {
 			case b.serveDoneCh <- scheduler.ServeDoneEvent{ModelID: modelID}:
 			case <-b.shutdownCtx.Done():
 			}
-		}()
+		}
+		if l := leaseFrom(r.Context()); l != nil {
+			l.begin(p, b.lateRequests(modelID), done)
+		} else {
+			defer done()
+		}
 		p.ServeHTTP(w, r)
 	}
 }
@@ -290,6 +300,11 @@ func setLocalHint(r *http.Request, p process.Process) {
 	}
 }
 
+func (b *baseRouter) lateRequests(modelID string) *lateRequests {
+	late, _ := b.late.LoadOrStore(modelID, &lateRequests{})
+	return late.(*lateRequests)
+}
+
 func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string) {
 	stopTimeout := b.swapTimeout()
 	timeout := b.healthCheckTimeout()
@@ -299,6 +314,12 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 		wg.Add(1)
 		go func(p process.Process, id string) {
 			defer wg.Done()
+			late := b.lateRequests(id)
+			defer late.reopen()
+			late.drain(ctx)
+			if ctx.Err() != nil {
+				return
+			}
 			if err := p.Stop(stopTimeout); err != nil {
 				b.logger.Warnf("%s: stopping %s failed: %v", b.name, id, err)
 			}

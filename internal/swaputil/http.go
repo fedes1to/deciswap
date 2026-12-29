@@ -44,6 +44,8 @@ var (
 	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
 	ErrNoLocalModelFound = fmt.Errorf("local model not found")
 	ErrInferencePaused   = fmt.Errorf("all inference is paused")
+	ErrModelPaused       = fmt.Errorf("model inference is paused")
+	ErrLocksUnreadable   = fmt.Errorf("inference locks could not be read")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -106,6 +108,13 @@ type StatusMarker interface {
 	MarkStatus(code int)
 	// WroteHeader reports whether a response status has already been written.
 	WroteHeader() bool
+}
+
+// AbortMarker is implemented by a ResponseWriter that needs to know whether it
+// got the whole response.
+type AbortMarker interface {
+	// MarkAborted records that the upstream stopped partway through the body.
+	MarkAborted()
 }
 
 // clientCtxKey carries the connection's own context past middleware that derive
@@ -194,6 +203,11 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
 	case errors.Is(err, ErrInferencePaused):
 		SendResponse(w, r, http.StatusServiceUnavailable, ErrInferencePaused.Error())
+	case errors.Is(err, ErrModelPaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrLocksUnreadable):
+		// The cause is a store error, which is not for the client.
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrLocksUnreadable.Error())
 	default:
 		SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("unspecific error: %v", err))
 	}
@@ -358,6 +372,11 @@ func ReplaceRequestModel(r *http.Request, model, replacement string) (*http.Requ
 		}
 		r.PostForm.Set("model", replacement)
 		replaceRequestBody(r, []byte(r.PostForm.Encode()))
+		// ParseForm leaves r.Form holding the old model and does nothing on a
+		// second call, so clear the parsed fields as the multipart case does:
+		// later handlers then read the model from the rewritten body.
+		r.Form = nil
+		r.PostForm = nil
 	default:
 		if err := r.ParseForm(); err != nil {
 			return r, fmt.Errorf("could not parse form: %w", err)
@@ -404,7 +423,10 @@ func replaceMultipartModel(form *multipart.Form, replacement string) ([]byte, st
 
 	for key, headers := range form.File {
 		for _, fh := range headers {
-			part, err := mw.CreateFormFile(key, fh.Filename)
+			// Reuse the part's original headers: CreateFormFile would replace
+			// the client's Content-Type (e.g. image/png) with
+			// application/octet-stream, which some upstreams reject.
+			part, err := mw.CreatePart(fh.Header)
 			if err != nil {
 				return nil, "", fmt.Errorf("error recreating form file %s: %w", key, err)
 			}
@@ -624,6 +646,14 @@ const (
 	KeySourceBearer           // Authorization: Bearer
 	KeySourceHeader           // x-api-key
 )
+
+// StripAuthHeaders deletes the request headers ExtractAPIKey reads a client
+// credential from, so a proxied request does not hand the client's key to an
+// upstream.
+func StripAuthHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-Api-Key")
+}
 
 // ExtractAPIKey pulls a candidate API key from the request, preferring Basic,
 // then Bearer, then x-api-key.

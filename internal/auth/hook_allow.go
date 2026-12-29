@@ -11,11 +11,13 @@ import (
 // neither auth nor apiKeys is configured.
 type hookAllow struct{}
 
-func newHookAllow(config.AuthHookSettings) (authorizer, error) {
+func newHookAllow(config.AuthHookSettings, Logger) (authorizer, error) {
 	return hookAllow{}, nil
 }
 
 func (hookAllow) Auth(_ *http.Request, id *Identity) (Decision, error) {
-	id.Grants().Set(grant.Root)
+	for _, g := range grant.FullAccess {
+		id.Grants().Set(g)
+	}
 	return Allow, nil
 }

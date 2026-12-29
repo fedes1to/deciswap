@@ -487,6 +487,52 @@ func TestProcessCommand_StripsUpstreamCORSHeaders(t *testing.T) {
 	}
 }
 
+func TestProcessCommand_DisablePassthroughAuth(t *testing.T) {
+	skipIfNoSimpleResponder(t)
+
+	for _, disable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disable=%v", disable), func(t *testing.T) {
+			var got http.Header
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/health" {
+					got = r.Header.Clone()
+				}
+			}))
+			t.Cleanup(upstream.Close)
+
+			cmd, _ := simpleResponderCmd(t, "-silent")
+			p, err := New(context.Background(), t.Name(), config.ModelConfig{
+				Cmd:                    cmd,
+				Proxy:                  upstream.URL,
+				CheckEndpoint:          "/health",
+				HealthCheckTimeout:     10,
+				DisablePassthroughAuth: disable,
+			}, logmon.NewWriter(io.Discard), logmon.NewWriter(io.Discard))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { p.Stop(testStopTimeout) })
+			_ = runAsync(t, p)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer client-key")
+			req.Header.Set("x-api-key", "client-key")
+			p.ServeHTTP(httptest.NewRecorder(), req)
+
+			wantAuth, wantKey := "Bearer client-key", "client-key"
+			if disable {
+				wantAuth, wantKey = "", ""
+			}
+			if v := got.Get("Authorization"); v != wantAuth {
+				t.Errorf("Authorization=%q want %q", v, wantAuth)
+			}
+			if v := got.Get("x-api-key"); v != wantKey {
+				t.Errorf("x-api-key=%q want %q", v, wantKey)
+			}
+		})
+	}
+}
+
 // TestProcessCommand_ReverseProxyPanicIsRecovered drives the full proxy path:
 // the upstream responds healthy on /health (so Run completes), then on the
 // actual proxied request it hijacks the connection and closes it mid-body.
@@ -874,5 +920,36 @@ func TestProcessCommand_ConcurrentRunStop(t *testing.T) {
 				p.Stop(testStopTimeout) //nolint: errcheck
 			}
 		}
+	}
+}
+
+func TestProcessCommand_TTL_WaitsForHold(t *testing.T) {
+	skipIfNoSimpleResponder(t)
+
+	cmd, port := simpleResponderCmd(t, "-silent")
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:                cmd,
+		Proxy:              fmt.Sprintf("http://127.0.0.1:%d", port),
+		CheckEndpoint:      "/health",
+		HealthCheckTimeout: 10,
+		UnloadAfter:        1,
+	})
+	runErr := runAsync(t, p)
+	release := p.Hold()
+
+	time.Sleep(2500 * time.Millisecond)
+	if got := p.State(); got != StateReady {
+		t.Fatalf("state=%s while held past the TTL, want ready", got)
+	}
+
+	release()
+	release()
+	if n := p.inflight.Load(); n != 0 {
+		t.Fatalf("inflight=%d after release, want 0", n)
+	}
+	select {
+	case <-runErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not stop after the hold ended")
 	}
 }

@@ -251,7 +251,7 @@ func (mp *metricsMonitor) newEntry(modelID string, task hint.Task, r *http.Reque
 		RespContentType: recorder.Header().Get("Content-Type"),
 		RespStatusCode:  recorder.Status(),
 		DurationMs:      int(time.Since(recorder.StartTime()).Milliseconds()),
-		Tokens:          TokenMetrics{ReasoningTokens: -1},
+		Tokens:          TokenMetrics{ReasoningTokens: -1, PromptMs: -1, DecodeMs: -1, QueueMs: -1, CacheRestoreMs: -1},
 	}
 	tm.Src = activitySource(r)
 
@@ -378,9 +378,13 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 // honoring the captureFields mask, and stores it under tm.CaptureID when one
 // was assigned. body is the response body to
 // capture (already decompressed by the caller); pass nil to omit it. Returns
-// true if a capture was stored.
+// true if a capture was stored. A request canSkipCaptures allows is never stored.
 func (mp *metricsMonitor) storeCapture(tm ActivityLogEntry, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string, body []byte) bool {
 	if !mp.enableCaptures || tm.CaptureID == "" {
+		return false
+	}
+	if canSkipCaptures(r) {
+		mp.debugf("metrics: not storing capture, skipCapture granted or no-capture header flag sent, id=%d path=%s", tm.ID, r.URL.Path)
 		return false
 	}
 	capture := ReqRespCapture{

@@ -1,5 +1,5 @@
 import { playgroundSessionHeaders } from "./playgroundSession";
-import { apiUrl } from "./apiPath";
+import { apiFetch } from "./uiAuth";
 import { csrfHeaders } from "./csrf";
 import type { ToolDefinition } from "./chatApi";
 
@@ -95,7 +95,7 @@ async function rpc(method: string, params?: unknown, toolName?: string, signal?:
     headers["Mcp-Name"] = toolName;
   }
 
-  const response = await fetch(apiUrl(MCP_ENDPOINT), {
+  const response = await apiFetch(MCP_ENDPOINT, {
     method: "POST",
     headers,
     body: JSON.stringify({

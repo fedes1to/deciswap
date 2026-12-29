@@ -8,7 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/server/async"
 	"github.com/mostlygeek/llama-swap/internal/tailcat"
 )
 
@@ -24,9 +27,11 @@ func newTailcatAllowServer(t *testing.T, allow, extra string) *Server {
 	cfg, err := config.LoadConfigFromReader(strings.NewReader(`
 models:
   real:
+    cmd: llama-server
     proxy: http://localhost:1
     aliases: [public]
   hidden:
+    cmd: llama-server
     proxy: http://localhost:2
 tailcat:
   models: [public]
@@ -197,6 +202,54 @@ func TestServer_TailcatAdminUnlocksNormalSurface(t *testing.T) {
 	}
 }
 
+func TestServer_TailcatVideosFollowModelAllowlist(t *testing.T) {
+	for _, api := range generationAPIs {
+		t.Run(api.createPath, func(t *testing.T) {
+			s := newTailcatPolicyServer(t, "")
+			t.Cleanup(s.tasks.Close)
+			call := func(method, path, body string) int {
+				w := httptest.NewRecorder()
+				s.ServeTailcatHTTP(w, tailcatRequest(method, path, body))
+				return w.Code
+			}
+			if got := call("POST", api.createPath, `{"model":"public"}`); got != http.StatusNotFound {
+				t.Fatalf("create without admin = %d, want 404", got)
+			}
+
+			s.cfg.Tailcat.Admin = true
+			if got := call("POST", api.createPath, `{"model":"public"}`); got != http.StatusOK {
+				t.Fatalf("create with an exposed model = %d, want 200", got)
+			}
+			if got := call("POST", api.createPath, `{"model":"hidden"}`); got != http.StatusNotFound {
+				t.Fatalf("create with a hidden model = %d, want 404", got)
+			}
+
+			// A job that is reached gets removed, as its lease never began.
+			for _, tt := range []struct {
+				name    string
+				job     *generationJob
+				reached bool
+			}{
+				{"hidden model", &generationJob{model: "hidden"}, false},
+				{"created through an exposed alias", &generationJob{model: "real", tailcat: true}, true},
+				{"exposed model", &generationJob{model: "real"}, true},
+			} {
+				if tt.name == "exposed model" {
+					s.cfg.Tailcat.Models = []string{"real"}
+				}
+				_, lease := router.WithLease(tailcatRequest("POST", api.createPath, ""))
+				tt.job.api, tt.job.id, tt.job.lease = api, "job", lease
+				s.tasks.Track(tt.job, async.Status{}, nil)
+				call("GET", api.jobsPath+"/job", "")
+				if _, tracked := s.tasks.Lookup("job"); tracked == tt.reached {
+					t.Errorf("%s: reached = %v, want %v", tt.name, !tracked, tt.reached)
+				}
+				s.tasks.Remove("job")
+			}
+		})
+	}
+}
+
 func TestServer_TailcatExposedModelIDsActiveProfileAndBarePeerNames(t *testing.T) {
 	s := newTailcatPolicyServer(t, `
 peers:
@@ -288,4 +341,54 @@ func TestServer_TailcatBodyTooLarge(t *testing.T) {
 			t.Fatalf("status = %d, want 404: %s", w.Code, w.Body.String())
 		}
 	})
+}
+
+func TestServer_TailcatAnonymousGrants(t *testing.T) {
+	s := newTailcatPolicyServer(t, `
+auth:
+  - use: apiKeys
+    settings: {keys: [secret]}
+  - use: anonymous
+grants:
+  - use: tailcatNode
+    settings: {nodes: ["*"]}
+    grants: [inference, {model: real}]
+`)
+	grantHooks, err := auth.NewGrantHooks(s.cfg.Grants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.grantHooks = grantHooks
+	s.routes()
+	node := "nodekey:" + strings.Repeat("ab", 32)
+	chat := func(key string) *http.Request {
+		r := tailcatRequest(http.MethodPost, "/v1/chat/completions", `{"model":"public"}`)
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		return r
+	}
+	viaTailcat := func(r *http.Request) *http.Request {
+		return r.WithContext(tailcat.ContextWithNodeKey(r.Context(), node))
+	}
+	tests := []struct {
+		name  string
+		serve func(http.ResponseWriter, *http.Request)
+		req   *http.Request
+		want  int
+	}{
+		{"anonymous over Tailcat", s.ServeTailcatHTTP, viaTailcat(chat("")), http.StatusOK},
+		{"anonymous off Tailcat", s.ServeHTTP, chat(""), http.StatusForbidden},
+		{"wrong key is not anonymous", s.ServeTailcatHTTP, viaTailcat(chat("nope")), http.StatusUnauthorized},
+		{"key over Tailcat", s.ServeTailcatHTTP, viaTailcat(chat("secret")), http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tt.serve(w, tt.req)
+			if w.Code != tt.want {
+				t.Fatalf("status = %d, want %d, body=%q", w.Code, tt.want, w.Body.String())
+			}
+		})
+	}
 }

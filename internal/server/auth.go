@@ -15,6 +15,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/mostlygeek/llama-swap/internal/tailcat"
 )
 
 // principalKind is how a request authenticated (contract 4.2).
@@ -130,12 +131,66 @@ func (s *Server) accessGate(class routeClass) chain.Middleware {
 // After a hook allows a request with a Basic credential, the cross-site
 // check below still applies: the browser may have attached that credential
 // to a request another site started.
-func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
+//
+// Then every grant hook runs and adds the grants of what matched, before the
+// Identity is sealed. Grant hooks never let in a request the chain refused.
+//
+// authMiddleware wraps CreateAuthMiddleware with the fork's admin gate.
+// When an admin account (or scoped keys) is configured, the hook chain's
+// allow hook must not admit unauthenticated requests: the access decision
+// table denies them here (401, no Basic challenge when admin is set up),
+// and scoped keys are denied operator routes. Without an admin account the
+// hook chain decides alone, exactly as upstream.
+func (s *Server) authMiddleware() chain.Middleware {
+	inner := CreateAuthMiddleware(s.authHooks, s.grantHooks, s.uiSessions, s.logs.ProxyLogs)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s.admin.Auth != nil && s.authEnforced() {
+				p := principalFrom(r.Context())
+				// No principal while auth is enforced: reject before the
+				// hook chain can allow it. Public routes never reach here.
+				if p.kind == principalNone {
+					if s.adminConfigured() {
+						writeAccessError(w, http.StatusUnauthorized, "unauthorized: admin login required", false)
+					} else if len(s.cfg.RequiredAPIKeys) > 0 {
+						writeAccessError(w, http.StatusUnauthorized, "unauthorized: invalid or missing API key", true)
+					} else {
+						writeAccessError(w, http.StatusUnauthorized, "unauthorized: invalid or missing API key", false)
+					}
+					return
+				}
+				// A scoped key must not be admitted by the hook chain
+				// (the allow hook would grant it full access): inject its
+				// scoped grants directly. Operator routes then 403 on the
+				// grant check, inference is limited to its models.
+				if p.kind == principalKey {
+					id := &auth.Identity{}
+					id.Grants().Set(grant.Inference)
+					for _, m := range p.key.Models {
+						id.Grants().Set(grant.Model(m))
+					}
+					next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
+					return
+				}
+			}
+			inner(next).ServeHTTP(w, r)
+		})
+	}
+}
+
+// sessions reads the UI's session cookie; nil means ui.session's defaults.
+func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessions *uiSessions, logger *logmon.Monitor) chain.Middleware {
+	if sessions == nil {
+		sessions = newUISessions(config.UISessionConfig{})
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r, credentials := sessions.authRequests(r)
+			tailcatNode, _ := tailcat.NodeKeyFromContext(r.Context())
 			for _, h := range hooks {
 				id := &auth.Identity{}
-				d, err := h.Auth(r, id)
+				id.SetTailcatNode(tailcatNode)
+				d, err := h.Auth(credentials, id)
 				if err != nil {
 					logger.Errorf("auth.%s failed on %s %s: %v", h.Name(), r.Method, r.URL.Path, err)
 					swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: auth check failed")
@@ -145,27 +200,59 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 					logger.Debugf("auth.%s: %s %s %s", h.Name(), d, r.Method, r.URL.Path)
 					continue
 				}
-				logger.Debugf("auth.%s: allow %s %s (credential: %s, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Grants())
+				logger.Debugf("auth.%s: allow %s %s (credential: %s, subject: %q, tailcat: %q, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Subject(), id.TailcatNode(), id.Grants())
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
+				}
+				for _, p := range grantHooks {
+					bag, err := p.Grants(r, id)
+					if err != nil {
+						logger.Errorf("%s failed on %s %s: %v", p.Name(), r.Method, r.URL.Path, err)
+						swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: grant check failed")
+						return
+					}
+					if bag != nil {
+						logger.Debugf("%s: match %s %s (adds: %s)", p.Name(), r.Method, r.URL.Path, bag)
+						id.Grants().Merge(bag)
+					}
+				}
+				r = r.WithContext(auth.NewContext(r.Context(), id))
+				auth.StripUngrantedHeaderFlags(r)
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// The hook chain models API keys only. An admin session, a legacy
+			// apiKeys entry, or a scoped key is resolved by
+			// principalMiddleware before the mux runs; admit it rather than
+			// refusing it. Admin and legacy principals get full access; a
+			// scoped key gets inference for its models only, so the route
+			// grant check still keeps it out of operator routes.
+			if p := principalFrom(r.Context()); p.kind != principalNone {
+				id := &auth.Identity{}
+				if p.kind == principalKey {
+					id.Grants().Set(grant.Inference)
+					for _, m := range p.key.Models {
+						id.Grants().Set(grant.Model(m))
+					}
+				} else {
+					for _, g := range grant.FullAccess {
+						id.Grants().Set(g)
+					}
 				}
 				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
 				return
 			}
 
-			// The hook chain models API keys only. An admin session or a
-			// scoped key is resolved by principalMiddleware before the mux
-			// runs; admit it with full access rather than refusing it.
-			if p := principalFrom(r.Context()); p.kind != principalNone {
-				id := &auth.Identity{}
-				id.Grants().Set(grant.Root)
-				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
-				return
-			}
-
 			logger.Infof("unauthorized: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
-			w.Header().Set("WWW-Authenticate", `Basic realm="llama-swap"`)
+			challenge := `Basic realm="llama-swap"`
+			if r.Header.Get(uiRequestHeader) == "1" || r.URL.Path == uiSessionPath ||
+				r.Header.Get("Sec-Fetch-Mode") != "" ||
+				(r.Header.Get("Origin") != "" && swaputil.IsWebSocketUpgrade(r)) {
+				challenge = `Bearer realm="llama-swap"`
+			}
+			w.Header().Set("WWW-Authenticate", challenge)
 			swaputil.SendResponse(w, r, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
 		})
 	}

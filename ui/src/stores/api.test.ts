@@ -13,14 +13,14 @@ import {
   hasListedModels,
   inFlightRequests,
   inferencePaused,
+  pausedModels,
   inflightRequestEntries,
   models,
-  pauseInference,
   playgroundModels,
   profileModels,
   profiles,
-  resumeInference,
   selectorConfigs,
+  setInferencePaused,
   selectorModels,
   setActiveProfile,
   pendingProfileSwitch,
@@ -36,6 +36,8 @@ afterEach(() => {
   selectorConfigs.set([]);
   profiles.set([]);
   activeProfile.set(null);
+  inferencePaused.set(false);
+  pausedModels.set({});
   tailcatStatus.set({ enabled: false, address: "", models: [] });
 });
 
@@ -45,7 +47,7 @@ describe("tailcat api", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => status }));
 
     await expect(fetchTailcatStatus()).resolves.toEqual(status);
-    expect(fetch).toHaveBeenCalledWith("/api/tailcat");
+    expect(fetch).toHaveBeenCalledWith("/api/tailcat", undefined);
     expect(get(tailcatStatus)).toEqual(status);
   });
 
@@ -55,7 +57,8 @@ describe("tailcat api", () => {
 
     await getActivity({ srcPrefix: "tc:", page: 2, limit: 10, sort: "src", order: "asc" });
     expect(fetch).toHaveBeenCalledWith(
-      "/api/metrics/activity?page=2&limit=10&sort=src&order=asc&src_prefix=tc%3A"
+      "/api/metrics/activity?page=2&limit=10&sort=src&order=asc&src_prefix=tc%3A",
+      undefined,
     );
   });
 });
@@ -88,7 +91,7 @@ describe("selector api", () => {
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(fetchSelectorConfigs()).resolves.toEqual([selector]);
-    expect(mockFetch).toHaveBeenCalledWith("/api/selectors");
+    expect(mockFetch).toHaveBeenCalledWith("/api/selectors", undefined);
     expect(get(selectorConfigs)).toEqual([selector]);
   });
 
@@ -113,7 +116,7 @@ describe("hardware api", () => {
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
     await expect(getHardware()).resolves.toEqual(snapshot);
-    expect(fetch).toHaveBeenCalledWith("/api/hardware");
+    expect(fetch).toHaveBeenCalledWith("/api/hardware", undefined);
   });
 
   it("rejects unavailable hardware", async () => {
@@ -267,32 +270,40 @@ describe("api store event handling", () => {
     inferencePaused.set(false);
     handleAPIEventMessage(JSON.stringify({
       type: "pauseChanged",
-      data: JSON.stringify({ paused: true }),
+      data: JSON.stringify({ paused: true, models: {} }),
     }));
     expect(get(inferencePaused)).toBe(true);
     handleAPIEventMessage(JSON.stringify({
       type: "pauseChanged",
-      data: JSON.stringify({ paused: false }),
+      data: JSON.stringify({ paused: false, models: {} }),
     }));
     expect(get(inferencePaused)).toBe(false);
   });
 
-  it("ignores a pause response that arrives after a newer resume", async () => {
-    let finishPause: (value: unknown) => void = () => {};
-    const mockFetch = vi.fn()
-      .mockReturnValueOnce(new Promise((resolve) => { finishPause = resolve; }))
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ paused: false }) });
+  it("applies per-model pause snapshots and clears empty snapshots", () => {
+    handleAPIEventMessage(JSON.stringify({
+      type: "pauseChanged",
+      data: JSON.stringify({ paused: false, models: { m1: true } }),
+    }));
+    expect(get(pausedModels)).toEqual({ m1: true });
+
+    handleAPIEventMessage(JSON.stringify({
+      type: "pauseChanged",
+      data: JSON.stringify({ paused: false, models: {} }),
+    }));
+    expect(get(pausedModels)).toEqual({});
+  });
+
+  it("pauses through the API and leaves the state to the event", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", mockFetch);
-    inferencePaused.set(false);
 
-    const pausing = pauseInference();
-    // The pause event arrives while the pause request waits for models to stop.
-    handleAPIEventMessage(JSON.stringify({ type: "pauseChanged", data: JSON.stringify({ paused: true }) }));
-    await resumeInference();
-    expect(get(inferencePaused)).toBe(false);
-
-    finishPause({ ok: true, json: async () => ({ paused: true }) });
-    await pausing;
+    await setInferencePaused(true);
+    await setInferencePaused(false, "org/m 1");
+    expect(mockFetch.mock.calls).toEqual([
+      ["/api/models/pause", { method: "POST" }],
+      ["/api/models/resume/org/m%201", { method: "POST" }],
+    ]);
     expect(get(inferencePaused)).toBe(false);
   });
 
@@ -398,7 +409,7 @@ describe("api store event handling", () => {
 
     await fetchPlaygroundModels();
 
-    expect(mockFetch).toHaveBeenCalledWith("/v1/models");
+    expect(mockFetch).toHaveBeenCalledWith("/v1/models", undefined);
     expect(get(playgroundModels).map((model) => model.id)).not.toContain("variant");
     expect(get(playgroundModels).find((model) => model.id === "real")).toMatchObject({
       aliases: ["variant", "alternate"],

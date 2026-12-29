@@ -137,6 +137,48 @@ func TestReload_LoadSourcesFingerprint(t *testing.T) {
 	assert.Empty(t, fp)
 }
 
+// TestRunValidate_AuthFile pins that -validate reads an authFile the config
+// uses, as startup does, so a file llama-swap would refuse to start with fails
+// validation too. A valid one keeps the usual one-line output.
+func TestRunValidate_AuthFile(t *testing.T) {
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "auth.yaml")
+	configPath := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+auth:
+  - use: authFile
+    settings:
+      path: `+authPath+`
+models:
+  model1:
+    cmd: server --port ${PORT}
+    proxy: http://localhost:8080
+`), 0644))
+
+	for name, c := range map[string]struct{ file, want string }{
+		"missing file":  {"", "auth[0] (authFile): auth file:"},
+		"invalid YAML":  {"keys: [\n", "auth[0] (authFile): auth file"},
+		"unknown grant": {"keys:\n  - {name: a, key: k, grants: [admin]}\n", "unknown grant"},
+		"bad hash":      {"keys:\n  - {name: a, key: \"sha256:abc\", grants: [operator]}\n", "SHA-256 in hex, 64 digits"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			os.Remove(authPath)
+			if c.file != "" {
+				require.NoError(t, os.WriteFile(authPath, []byte(c.file), 0600))
+			}
+			var buf strings.Builder
+			assert.Equal(t, 1, runValidate(configPath, "", &buf))
+			assert.Contains(t, buf.String(), "config validation failed")
+			assert.Contains(t, buf.String(), c.want)
+		})
+	}
+
+	require.NoError(t, os.WriteFile(authPath, []byte("keys:\n  - {name: a, key: k, grants: [operator]}\n"), 0600))
+	var buf strings.Builder
+	assert.Equal(t, 0, runValidate(configPath, "", &buf))
+	assert.Equal(t, "config is valid: 1 model(s), 0 peer(s)\n", buf.String())
+}
+
 func TestServeUnixHTTP_SocketLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix filesystem socket semantics")
@@ -204,4 +246,20 @@ func TestServeUnixHTTP_SocketLifecycle(t *testing.T) {
 
 func TestServeUnixHTTP_RequiresAbsolutePath(t *testing.T) {
 	require.ErrorContains(t, serveUnixHTTP(&http.Server{}, "relative.sock", "", ""), "absolute")
+}
+
+func TestListenURL(t *testing.T) {
+	tests := []struct {
+		scheme, addr, want string
+	}{
+		{"http", ":8080", "http://localhost:8080"},
+		{"https", ":8443", "https://localhost:8443"},
+		{"http", "127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http", "0.0.0.0:9292", "http://0.0.0.0:9292"},
+		{"http", "[::1]:8080", "http://[::1]:8080"},
+		{"http", "example.com", "http://example.com"},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, listenURL(tt.scheme, tt.addr), "addr %q", tt.addr)
+	}
 }
