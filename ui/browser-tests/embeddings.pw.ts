@@ -113,20 +113,6 @@ test("TestEmbeddings_DraftsAndAutoDoNotSurviveReload", async ({ page }) => {
   await expect(primary).toHaveValue("Gravity bends light around stars");
   await page.clock.fastForward(1000);
   expect(requests).toEqual([]);
-
-  await primary.fill("Draft before sign-in");
-  await comparison.fill("Comparison before sign-in");
-  await auto.click();
-  await page.route("**/api/ui/session", (route) => route.fulfill({ status: 401 }));
-  await page.evaluate(async (authPath) => {
-    const { checkSession } = await import(authPath);
-    await checkSession();
-  }, "/src/lib/uiAuth.ts");
-  await expect(auto).toHaveAttribute("aria-checked", "false");
-  await expect(primary).toHaveValue("Gravity bends light around stars");
-  await expect(comparison).toHaveValue("");
-  await page.clock.fastForward(1000);
-  expect(requests).toEqual([]);
 });
 
 test.describe("embedding visualizations", () => {

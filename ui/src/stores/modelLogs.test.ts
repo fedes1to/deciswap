@@ -1,14 +1,11 @@
-import { writable, type Writable } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiFetch = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>();
 vi.mock("../lib/uiAuth", () => ({
   apiFetch: (path: string, init?: RequestInit) => apiFetch(path, init),
-  loginRequired: writable(false),
 }));
 
 const { RECONNECT_DELAY_MS, streamModelLog } = await import("./modelLogs");
-const loginRequired = (await import("../lib/uiAuth")).loginRequired as unknown as Writable<boolean>;
 
 // stream returns a response whose body sends chunks, then ends unless kept
 // open.
@@ -25,7 +22,6 @@ function stream(chunks: string[], keepOpen = false): Response {
 describe("streamModelLog", () => {
   beforeEach(() => {
     apiFetch.mockReset();
-    loginRequired.set(false);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   });
   afterEach(() => vi.useRealTimers());
@@ -91,20 +87,6 @@ describe("streamModelLog", () => {
     }
   });
 
-  it("stops on a refused request, and starts again after sign-in", async () => {
-    apiFetch.mockResolvedValueOnce(new Response(null, { status: 401 })).mockResolvedValueOnce(stream(["signed in\n"], true));
-    const seen: string[] = [];
-    const unsubscribe = streamModelLog("m1").subscribe((v) => seen.push(v));
-    await vi.waitFor(() => expect(seen.at(-1)).toBe("Failed to load logs (HTTP 401)\n"));
-    await vi.advanceTimersByTimeAsync(RECONNECT_DELAY_MS * 3);
-    expect(apiFetch).toHaveBeenCalledTimes(1);
-
-    loginRequired.set(true);
-    loginRequired.set(false);
-    await vi.waitFor(() => expect(seen.at(-1)).toBe("signed in\n"));
-    expect(apiFetch).toHaveBeenCalledTimes(2);
-    unsubscribe();
-  });
 
   it("doesn't reopen once the view has closed", async () => {
     apiFetch.mockResolvedValue(stream(["first\n"]));

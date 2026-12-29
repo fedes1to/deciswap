@@ -1,7 +1,6 @@
 <script lang="ts">
   import { link } from "svelte-spa-router";
   import { FerrisWheel, Boxes, Activity, Cat, ScrollText, Gauge, Cpu, Sun, Moon, Monitor, ChevronRight, Settings, CircleQuestionMark, ShieldCheck, Split, Network, LogOut } from "@lucide/svelte";
-  import { signOut, signedIn } from "$lib/uiAuth";
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import * as Collapsible from "$lib/components/ui/collapsible/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -9,7 +8,7 @@
   import { currentRoute } from "../stores/route";
   import { playgroundActivity, docsAgentStreaming } from "../stores/playgroundActivity";
   import { performanceEnabled, models, tailcatStatus, helpAgentEnabled } from "../stores/api";
-  import { adminSession } from "../stores/admin";
+  import { adminSession, logout } from "../stores/admin";
   import { showUnlistedModels, groupByClass } from "../stores/modelDisplay";
   import { modelsMenuOpen, peersMenuOpen, modelsGroupsCollapsed } from "../stores/sidebar";
   import { groupModelsByClass, modelClassLabels, sectionStatusDotColor } from "../lib/modelClasses";
@@ -41,7 +40,11 @@
   let signOutError = $state("");
 
   async function handleSignOut(): Promise<void> {
-    signOutError = (await signOut()) ?? "";
+    try {
+      await logout();
+    } catch {
+      signOutError = "Could not reach llama-swap to sign out.";
+    }
   }
 
   function isActive(path: string, current: string): boolean {
@@ -473,7 +476,7 @@
           {/if}
           <span class="sr-only">Toggle theme</span>
         </Button>
-        {#if $signedIn}
+        {#if $adminSession?.authenticated}
           <Button variant="ghost" size="icon" onclick={handleSignOut} title="Sign out">
             <LogOut />
             <span class="sr-only">Sign out</span>

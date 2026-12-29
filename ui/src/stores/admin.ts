@@ -2,6 +2,7 @@ import { get, writable } from "svelte/store";
 import {
   AdminApiError,
   getAdminSession,
+  logoutAdmin,
   needsAdminLogin,
   requestPathname,
   type AdminSession,
@@ -16,6 +17,12 @@ export async function refreshAdminSession(): Promise<void> {
   } catch (error) {
     console.error("Failed to load admin session:", error);
   }
+}
+
+/** Ends the admin session, clearing the store so the login gate takes over. */
+export async function logout(): Promise<void> {
+  await logoutAdmin();
+  adminSession.set({ setupRequired: false, authenticated: false, username: "", twoFactorEnabled: false });
 }
 
 /** Message for a failed admin call. A 401 re-checks the session, so an expired session falls back to the login page. */

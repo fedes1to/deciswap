@@ -164,34 +164,15 @@ Building:
   that prefixes messages with the hook's name, for events outside a single
   request, such as a file changing. Per-request decisions are logged by the
   middleware.
-- The health checks and static UI assets are outside the chain. The UI checks
-  access with `GET /api/ui/session`, which reads the session cookie, and
-  submits a Bearer key to `POST /api/ui/session`. Both need the `operator`
-  grant, so a key without it can't sign in. The POST sets an encrypted,
-  HttpOnly, SameSite=Strict session cookie for same-origin requests. Sign-in
-  attempts are limited to two per second with a burst of ten per direct peer
-  IP (or IPv6 /64), before the chain runs.
-  Clients connected through the same reverse proxy share its allowance.
-  Auth middleware checks the key in the cookie through the current hook chain
-  and strips the cookie before the request goes downstream. Explicit API
-  credentials take precedence. The encryption key is process-local and
-  survives a config reload, unless `ui.session.secret` sets it.
-- The cookie seals the key with the sign-in time, the last renewal, an expiry
-  set from `ui.session.ttl` and capped at `ui.session.maxLifetime` after
-  sign-in, and the Secure flag and cookie path sign-in chose, which renewal
-  and sign-out reuse whatever the later request shows. A session past its
-  expiry, unused for the current ttl since its last renewal, or older than the
-  current maxLifetime is no session at all, so lowering either applies to
-  sessions already issued. `GET /api/ui/session` renews it only when the probe
-  sends `X-Llama-Swap-Renew: 1`, which the UI does on load and when someone
-  clicks or types, at most once a minute; the probe after a refused request
-  and requests in the background never renew. An event or log stream a session
-  opened ends when that session would under the current settings
-  (`uiSessions.end`, `uiSessionStreamContext`), judged from the cookie that
-  opened it, so a stream in use reconnects about once per ttl with the renewed
-  cookie; the UI's event, log and model log views all reconnect. `DELETE
-  /api/ui/session` expires the cookie, from the UI's own pages only; sessions
-  are not stored, so a copied cookie lasts until it expires.
+- The health checks and static UI assets are outside the chain. The web UI
+  itself is gated by the admin session: `App.svelte` shows the setup or login
+  form until `GET /api/admin/session` reports an authenticated admin. There
+  is no API-key browser session any more. API clients still authenticate with
+  `Authorization: Bearer`, `x-api-key`, or Basic through the hook chain; a
+  legacy `apiKeys` entry or a scoped key that carries `operator` reaches the
+  ops routes but does not open `/ui/`. The admin session cookie is
+  `llama_swap_session` (12h idle, 7d absolute, from `internal/auth`), and
+  cookie-authenticated unsafe requests need `X-Requested-With: llama-swap`.
 
 ## Grant hooks
 

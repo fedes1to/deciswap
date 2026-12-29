@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -88,7 +89,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sendChan := make(chan []byte, 10)
-	ctx, cancel := uiSessionStreamContext(r)
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	cancelSub := logger.OnLogData(func(data []byte) {
 		select {

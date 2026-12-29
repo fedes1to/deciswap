@@ -35,7 +35,19 @@ function bodyOf(call: FetchCall): any {
 }
 
 function headersOf(call: FetchCall): Record<string, string> {
-  return call.init.headers as Record<string, string>;
+  // Fetch normalizes header names to lowercase; map them back to the
+  // canonical casing the assertions use.
+  const canonical: Record<string, string> = {
+    "mcp-protocol-version": "Mcp-Protocol-Version",
+    "mcp-method": "Mcp-Method",
+    "mcp-name": "Mcp-Name",
+    "content-type": "Content-Type",
+  };
+  const out: Record<string, string> = {};
+  for (const [name, value] of new Headers(call.init.headers).entries()) {
+    out[canonical[name] ?? name] = value;
+  }
+  return out;
 }
 
 afterEach(() => {

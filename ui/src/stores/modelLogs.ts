@@ -1,5 +1,5 @@
 import { writable, type Readable } from "svelte/store";
-import { apiFetch, loginRequired } from "../lib/uiAuth";
+import { apiFetch } from "../lib/uiAuth";
 
 const LOG_LENGTH_LIMIT = 1024 * 100; /* 100KB of log data */
 /** How long to wait before reopening a log stream that ended or failed. */
@@ -12,21 +12,14 @@ export const RECONNECT_MAX_DELAY_MS = 5000;
  * GET /logs/stream/{modelId} and accumulating text into a store. The
  * returned store is Readable: callers never write to it. The stream is
  * closed automatically when the last subscriber unsubscribes.
- *
- * Like the UI's event streams, it stops while sign-in is required and starts
- * again after sign-in, since the view stays mounted behind the sign-in form.
  */
 export function streamModelLog(modelId: string): Readable<string> {
   const store = writable<string>("");
   let controller: AbortController | null = null;
-  let stopWatchingSignIn: (() => void) | null = null;
 
   // run streams until signal aborts. It reopens a stream the server ended,
-  // as it does when the browser session that opened it would end even if
-  // the session was renewed since, and retries server errors and lost
-  // connections with growing waits. Another failure stops it: a refused
-  // request until sign-in starts it again, and others, such as a model with
-  // no local logs, for good.
+  // and retries server errors and lost connections with growing waits.
+  // Another failure stops it, such as a model with no local logs.
   async function run(signal: AbortSignal) {
     let failures = 0;
     while (!signal.aborted) {
@@ -80,26 +73,19 @@ export function streamModelLog(modelId: string): Readable<string> {
     }
   }
 
-  function stop() {
-    controller?.abort();
-    controller = null;
-  }
-
   return {
     subscribe(sub: (v: string) => void) {
       const unsub = store.subscribe(sub);
-      stopWatchingSignIn ??= loginRequired.subscribe((required) => {
-        stop();
-        if (!required) {
-          controller = new AbortController();
-          void run(controller.signal);
-        }
-      });
+      if (!controller) {
+        controller = new AbortController();
+        void run(controller.signal);
+      }
       return () => {
         unsub();
-        stopWatchingSignIn?.();
-        stopWatchingSignIn = null;
-        stop();
+        if (controller) {
+          controller.abort();
+          controller = null;
+        }
         store.set("");
       };
     },

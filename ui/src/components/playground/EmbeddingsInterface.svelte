@@ -10,7 +10,6 @@
   import { isComposingKey } from "../../lib/ime";
   import { matchesModel, type ModelMatcher } from "../../lib/modelUtils";
   import { formatEmbeddingValue } from "../../lib/embeddingMatrix";
-  import { loginRequired } from "../../lib/uiAuth";
   import { persistentStore } from "../../stores/persistent";
   import { selectedPlaygroundTab } from "../../stores/playground";
   import { playgroundStores } from "../../stores/playgroundActivity";
@@ -70,13 +69,6 @@
   });
 
   $effect(() => {
-    if (!$loginRequired) return;
-    iface.cancel();
-    auto = false;
-    resetDrafts();
-  });
-
-  $effect(() => {
     if (!isLoading) return;
     const timer = setTimeout(() => {
       showProgress = true;
@@ -98,7 +90,7 @@
   });
 
   $effect(() => {
-    if (!auto || $loginRequired || $currentRoute !== "/playground" || $selectedPlaygroundTab !== "embeddings") return;
+    if (!auto || $currentRoute !== "/playground" || $selectedPlaygroundTab !== "embeddings") return;
     if (!input.trim()) {
       result = null;
       $error = null;
@@ -130,7 +122,7 @@
   });
 
   async function submit() {
-    if (!hasInput || isLoading || $loginRequired) return;
+    if (!hasInput || isLoading) return;
 
     const model = $selectedModelStore;
     const text = input;
@@ -152,7 +144,7 @@
             if (!signal.aborted) result = { ...artwork, artwork: () => Promise.resolve(artwork) };
             return;
           } catch (e) {
-            if (signal.aborted || $loginRequired) return;
+            if (signal.aborted) return;
             artworkError = e instanceof Error ? e : new Error(String(e));
           }
         }

@@ -1,4 +1,4 @@
-import { apiFetch, loginRequired } from "./uiAuth";
+import { apiFetch } from "./uiAuth";
 
 function startServerEvents(
   path: string,
@@ -70,18 +70,8 @@ export function connectServerEvents(
   message: (data: string) => void,
   disconnect?: () => void,
 ): () => void {
-  let stop: (() => void) | undefined;
-  const unsubscribe = loginRequired.subscribe((required) => {
-    if (required) {
-      stop?.();
-      stop = undefined;
-      disconnect?.();
-    } else {
-      stop = startServerEvents(path, open, message, disconnect);
-    }
-  });
+  const stop = startServerEvents(path, open, message, disconnect);
   return () => {
-    unsubscribe();
-    stop?.();
+    stop();
   };
 }

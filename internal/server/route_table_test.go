@@ -55,7 +55,6 @@ func TestServer_RouteAccess(t *testing.T) {
 		"/audiocpp":                   upstream,
 		"/audiocpp/{audioCppPath...}": upstream,
 
-		"/api/ui/session":                    operator,
 		"GET /logs":                          operator,
 		"GET /logs/stream":                   operator,
 		"GET /logs/stream/{logMonitorID...}": operator,
@@ -144,13 +143,6 @@ func TestServer_RouteGrants(t *testing.T) {
 		return func() *http.Request { return httptest.NewRequest(http.MethodGet, path, nil) }
 	}
 
-	signIn := func() *http.Request {
-		r := httptest.NewRequest(http.MethodPost, uiSessionPath, nil)
-		r.Header.Set("Sec-Fetch-Site", "same-origin")
-		r.Header.Set("Authorization", "Bearer key")
-		return r
-	}
-
 	cases := []struct {
 		name     string
 		grants   []grant.Grant
@@ -163,9 +155,6 @@ func TestServer_RouteGrants(t *testing.T) {
 		{"model without inference", []grant.Grant{grant.Model("m1"), grant.Operator}, chat, http.StatusForbidden, "inference not granted"},
 		{"operator page", []grant.Grant{grant.Operator}, get("/running"), http.StatusOK, ""},
 		{"operator page without operator", []grant.Grant{grant.Inference, grant.Upstream, grant.Model("**")}, get("/running"), http.StatusForbidden, "operator not granted"},
-		{"ui without operator", []grant.Grant{grant.Inference, grant.Model("**")}, get(uiSessionPath), http.StatusForbidden, "operator not granted"},
-		{"ui sign-in without operator", []grant.Grant{grant.Inference, grant.Model("**")}, signIn, http.StatusForbidden, "operator not granted"},
-		{"ui sign-in with operator", []grant.Grant{grant.Operator}, signIn, http.StatusNoContent, ""},
 		{"upstream without upstream", []grant.Grant{grant.Inference, grant.Model("**")}, get("/upstream/m1/"), http.StatusForbidden, "upstream not granted"},
 		{"full access reaches operator pages", grant.FullAccess, get("/running"), http.StatusOK, ""},
 		{"public route needs nothing", nil, get("/health"), http.StatusOK, ""},

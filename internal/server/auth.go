@@ -135,6 +135,10 @@ func (s *Server) accessGate(class routeClass) chain.Middleware {
 // Then every grant hook runs and adds the grants of what matched, before the
 // Identity is sealed. Grant hooks never let in a request the chain refused.
 //
+// uiRequestHeader marks requests the web UI makes so a 401 answers with a
+// Bearer challenge instead of a Basic one that would pop a credential dialog.
+const uiRequestHeader = "X-Llama-Swap-UI"
+
 // authMiddleware wraps CreateAuthMiddleware with the fork's admin gate.
 // When an admin account (or scoped keys) is configured, the hook chain's
 // allow hook must not admit unauthenticated requests: the access decision
@@ -142,7 +146,7 @@ func (s *Server) accessGate(class routeClass) chain.Middleware {
 // and scoped keys are denied operator routes. Without an admin account the
 // hook chain decides alone, exactly as upstream.
 func (s *Server) authMiddleware() chain.Middleware {
-	inner := CreateAuthMiddleware(s.authHooks, s.grantHooks, s.uiSessions, s.logs.ProxyLogs)
+	inner := CreateAuthMiddleware(s.authHooks, s.grantHooks, s.logs.ProxyLogs)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if s.admin.Auth != nil && s.authEnforced() {
@@ -178,19 +182,14 @@ func (s *Server) authMiddleware() chain.Middleware {
 	}
 }
 
-// sessions reads the UI's session cookie; nil means ui.session's defaults.
-func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessions *uiSessions, logger *logmon.Monitor) chain.Middleware {
-	if sessions == nil {
-		sessions = newUISessions(config.UISessionConfig{})
-	}
+func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, logger *logmon.Monitor) chain.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r, credentials := sessions.authRequests(r)
 			tailcatNode, _ := tailcat.NodeKeyFromContext(r.Context())
 			for _, h := range hooks {
 				id := &auth.Identity{}
 				id.SetTailcatNode(tailcatNode)
-				d, err := h.Auth(credentials, id)
+				d, err := h.Auth(r, id)
 				if err != nil {
 					logger.Errorf("auth.%s failed on %s %s: %v", h.Name(), r.Method, r.URL.Path, err)
 					swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: auth check failed")
@@ -247,7 +246,7 @@ func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessio
 
 			logger.Infof("unauthorized: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 			challenge := `Basic realm="llama-swap"`
-			if r.Header.Get(uiRequestHeader) == "1" || r.URL.Path == uiSessionPath ||
+			if r.Header.Get(uiRequestHeader) == "1" ||
 				r.Header.Get("Sec-Fetch-Mode") != "" ||
 				(r.Header.Get("Origin") != "" && swaputil.IsWebSocketUpgrade(r)) {
 				challenge = `Bearer realm="llama-swap"`

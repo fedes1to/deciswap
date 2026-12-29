@@ -47,7 +47,7 @@ describe("tailcat api", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => status }));
 
     await expect(fetchTailcatStatus()).resolves.toEqual(status);
-    expect(fetch).toHaveBeenCalledWith("/api/tailcat", undefined);
+    expect(fetch).toHaveBeenCalledWith("/api/tailcat", expect.objectContaining({}));
     expect(get(tailcatStatus)).toEqual(status);
   });
 
@@ -58,7 +58,7 @@ describe("tailcat api", () => {
     await getActivity({ srcPrefix: "tc:", page: 2, limit: 10, sort: "src", order: "asc" });
     expect(fetch).toHaveBeenCalledWith(
       "/api/metrics/activity?page=2&limit=10&sort=src&order=asc&src_prefix=tc%3A",
-      undefined,
+      expect.objectContaining({}),
     );
   });
 });
@@ -91,7 +91,7 @@ describe("selector api", () => {
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(fetchSelectorConfigs()).resolves.toEqual([selector]);
-    expect(mockFetch).toHaveBeenCalledWith("/api/selectors", undefined);
+    expect(mockFetch).toHaveBeenCalledWith("/api/selectors", expect.objectContaining({}));
     expect(get(selectorConfigs)).toEqual([selector]);
   });
 
@@ -116,7 +116,7 @@ describe("hardware api", () => {
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
     await expect(getHardware()).resolves.toEqual(snapshot);
-    expect(fetch).toHaveBeenCalledWith("/api/hardware", undefined);
+    expect(fetch).toHaveBeenCalledWith("/api/hardware", expect.objectContaining({}));
   });
 
   it("rejects unavailable hardware", async () => {
@@ -301,8 +301,8 @@ describe("api store event handling", () => {
     await setInferencePaused(true);
     await setInferencePaused(false, "org/m 1");
     expect(mockFetch.mock.calls).toEqual([
-      ["/api/models/pause", { method: "POST" }],
-      ["/api/models/resume/org/m%201", { method: "POST" }],
+      ["/api/models/pause", expect.objectContaining({ method: "POST" })],
+      ["/api/models/resume/org/m%201", expect.objectContaining({ method: "POST" })],
     ]);
     expect(get(inferencePaused)).toBe(false);
   });
@@ -409,7 +409,7 @@ describe("api store event handling", () => {
 
     await fetchPlaygroundModels();
 
-    expect(mockFetch).toHaveBeenCalledWith("/v1/models", undefined);
+    expect(mockFetch).toHaveBeenCalledWith("/v1/models", expect.objectContaining({}));
     expect(get(playgroundModels).map((model) => model.id)).not.toContain("variant");
     expect(get(playgroundModels).find((model) => model.id === "real")).toMatchObject({
       aliases: ["variant", "alternate"],

@@ -3,7 +3,7 @@ title: API keys, admin auth, and keeping secrets out of your config
 summary: Legacy apiKeys grant full access; scoped keys and an admin account with TOTP limit what a client can reach; auth hooks chain policies, and authFile grants limit keys by hook.
 category: guides
 tags: [security, api-keys, auth, admin, totp, recovery-codes, sessions, csrf, secrets, env, access-control, permissions, rate-limit, users, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, hash, sha256]
-config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret, store.path]
+config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, store.path]
 updated: 2026-12-18
 ---
 
@@ -34,52 +34,16 @@ apiKeys:
 API clients may present it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or
 the password in HTTP Basic.
 
-Open `/ui/` and enter your API key in the sign-in form. Your password manager
-can fill the key as a password. The browser keeps an encrypted session cookie.
-llama-swap checks the key against the current config on each request. If the
-key is removed, sign in again. The UI can load its sign-in page and static
-assets before authentication. If sign-in reports too many attempts, wait a
-moment and try again.
-
-A session ends once it goes unused for a week, and 30 days after sign-in at
-the latest. Loading the UI, clicking or typing in it renews the session, at
-most once a minute; requests a page makes in the background do not, so a tab
-left open still signs out, and its live log and event views stop then too.
-Working only in an upstream's own web UI through llama-swap, such as ComfyUI
-or llama-server's, doesn't renew it either. While someone is using the UI,
-its live log and event views reconnect about once per `ttl`, which briefly
-refreshes the page they are on; with a short `ttl` that happens often. A
-restart signs everyone out, unless `ui.session.secret` is set:
-
-```yaml
-ui:
-  session:
-    ttl: 168h                                 # idle timeout; 0s for none
-    maxLifetime: 720h                         # from sign-in; 0s for no cap
-    secret: "${env.LLAMA_SWAP_UI_SECRET}"     # 32+ characters
-```
-
-`ttl` and `maxLifetime` are `0s` or at least `5m`, and a bare `0` without a
-unit is refused. When both are set, `maxLifetime` can't be shorter than
-`ttl`, including the 168h default, so `maxLifetime: 24h` on its own is
-refused: set a `ttl` of 24h or less with it. A `secret` that is set but
-empty, such as an env macro whose variable is empty, is an error rather than
-no secret; keep the macro in quotes as above, since unquoted an empty value
-reads as no secret at all. Instances with the same secret and keys share a
-sign-in when the browser reaches them at the same host name and path, such
-as behind one load balancer, since the cookie belongs to that host and the
-UI's path. Lowering `ttl` or `maxLifetime` applies to sessions already
-signed in: one ends once unused for the new `ttl`, or the new `maxLifetime`
-after sign-in.
-
-The sign-out button at the bottom of the sidebar ends the session in that
-browser. Close the UI's other tabs first: one renewing the session at that
-moment can sign the browser back in, and if one did, sign out again.
-Sessions are not stored on the server, so sign-out can't end a copy of the
-cookie taken earlier, which lasts until it expires, or, with both `ttl` and
-`maxLifetime` at `0s`, until the secret or the key changes. To end every
-session, change `secret` (or restart without one); to end one key's
-sessions, remove the key.
+There is no API-key sign-in for the web UI. With an admin account set up,
+`/ui/` shows the admin login (or the first-run setup form) and nothing else
+until you sign in with the admin username, password and optional two-factor
+code; see [The admin account](#the-admin-account). Without an admin account
+the UI is open to anyone who can reach it, just like the API, so do not expose
+it on that basis alone. A legacy or scoped API key still authenticates API
+clients (`Authorization: Bearer <key>`, `x-api-key`, or the Basic password),
+but it no longer opens the web UI: knowing a client key is not enough to use
+the browser interface, unload models from `/ui/`, or reach the ops endpoints
+from a browser session.
 
 Generate a real one:
 
@@ -359,7 +323,7 @@ default for a fresh instance.
 | route class | routes | anonymous | legacy `apiKeys` | scoped key | admin session |
 | --- | --- | --- | --- | --- | --- |
 | public | `/health`, `/wol-health`, `/`, `/favicon.ico`, the UI manifest and its icons, `GET /api/admin/session`, `POST /api/admin/setup`, `POST /api/admin/login` | allow | allow | allow | allow |
-| UI | `GET /ui/*` | allow while nothing is configured, and again once an admin account exists so the login form can load; otherwise 401 | allow | 403 | allow |
+| UI | `GET /ui/*` | allow while nothing is configured, and again once an admin account exists so the login form can load; otherwise 401 | denied by the UI gate (401/403 via the auth chain; the shell shows the login form) | 403 | allow |
 | admin API | `/api/admin/*` (everything not in the public row) | 401 | 403 | 403 | allow |
 | ops | `/api/*` (non-admin), `/logs`, `/logs/stream*`, `/metrics`, `/unload`, `/running`, `/api/mcp`, `/comfyui*`, `/audiocpp*` | allow while nothing is configured; otherwise 401 | allow | 403 | allow |
 | model requests | the model-dispatched routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/rerank`, `/sdapi/*`, `/infill`, …) and `/upstream/*` | allow while nothing is configured; otherwise 401 | allow | allowed models only; otherwise 403 | allow |
@@ -580,8 +544,9 @@ Grants only add: a key can never have less than its roles.
   across parts. It is checked against the model's real ID after aliases,
   selectors and profiles are applied. Peer models are checked as
   `<peer>/<model>`. `qwen*` matches `qwen-7b` but not `gpu-box/qwen-7b`.
-- Signing in to the web UI needs `operator`. The sign-in form refuses other
-  keys with "Access denied".
+- The web UI needs an admin session. An `authFile` key with `operator` still
+  reaches the ops routes (`/api/*`, `/logs`, `/metrics`) directly, but it does
+  not sign you in to `/ui/`.
 - The Playground in the web UI needs `operator`, `inference` and a `model`
   grant.
 - Every `name` is required, unique within its list, and may use letters,

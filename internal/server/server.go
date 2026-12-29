@@ -46,8 +46,6 @@ type Server struct {
 	authHooks []auth.Hook
 	// grantHooks is built from cfg.Grants alongside authHooks.
 	grantHooks []auth.GrantHook
-	// uiSessions is the UI's browser session, from ui.session.
-	uiSessions *uiSessions
 
 	logs *logmon.Group
 
@@ -338,7 +336,6 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 		cfg:           cfg,
 		authHooks:     authHooks,
 		grantHooks:    grantHooks,
-		uiSessions:    newUISessions(cfg.UI.Session),
 		logs:          logs,
 		inflight:      newInflightTracker(),
 		decisions:     newDecisionCache(decisionCacheSize, decisionCacheTTL),
@@ -608,7 +605,6 @@ func (s *Server) routes() {
 	} {
 		rt.publicFunc("GET /ui/"+name, s.handleUI)
 	}
-	rt.handleGuarded(uiSessionPath, grant.Operator, s.uiSessions.handler)
 	rt.publicFunc("GET /favicon.ico", s.handleFavicon)
 
 	rt.handleFunc("GET /logs", grant.Operator, s.handleLogs)
