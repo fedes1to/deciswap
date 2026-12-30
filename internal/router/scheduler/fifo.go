@@ -96,7 +96,9 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 //  4. Would collide with an in-flight swap (we'd stop their target, or they're
 //     stopping us) — park in the queue for OnSwapDone to drain.
 //  5. Would evict a process that is still handling requests — park in the
-//     queue. OnServeDone will retry when the busy process drains.
+//     queue. OnServeDone will retry when the busy process drains. Skipped
+//     when FifoConfig.PreemptBusy is set: the swap evicts the busy process
+//     immediately and its in-flight callers are dropped.
 //  6. Otherwise — start a new swap. This may run in parallel with other active
 //     swaps when their evict sets don't intersect.
 func (s *FIFO) OnRequest(req HandlerReq) {
@@ -136,15 +138,20 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 		return
 	}
 
-	// (5) Would evict a busy process — queue until it drains.
-	if conflictsWithInFlight(evict, s.inFlight) {
+	// (5) Would evict a busy process — queue until it drains, unless
+	// preemptBusy is set, in which case the swap stops the busy process now.
+	if conflictsWithInFlight(evict, s.inFlight) && !s.cfg.PreemptBusy {
 		s.logger.Debugf("%s: queuing request for model %s (would evict in-flight process)", s.name, req.Model)
 		s.enqueue(req)
 		return
 	}
 
 	// (6) Start a new (possibly parallel) swap.
-	s.logger.Debugf("%s: starting swap for model %s, evicting %v", s.name, req.Model, evict)
+	if conflictsWithInFlight(evict, s.inFlight) {
+		s.logger.Debugf("%s: starting swap for model %s now, preempting busy evict %v (preemptBusy)", s.name, req.Model, evict)
+	} else {
+		s.logger.Debugf("%s: starting swap for model %s, evicting %v", s.name, req.Model, evict)
+	}
 	s.startSwap(req, evict, running)
 }
 
@@ -468,7 +475,7 @@ func (s *FIFO) drainQueue() {
 			remaining = append(remaining, req)
 			continue
 		}
-		if conflictsWithInFlight(evict, s.inFlight) {
+		if conflictsWithInFlight(evict, s.inFlight) && !s.cfg.PreemptBusy {
 			remaining = append(remaining, req)
 			continue
 		}

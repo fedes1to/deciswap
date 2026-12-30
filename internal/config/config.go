@@ -336,6 +336,11 @@ type SchedulerSettings struct {
 
 type FifoConfig struct {
 	Priority map[string]int `yaml:"priority"` // model ID -> priority, default 0
+	// PreemptBusy, when true, lets a request for another model evict a
+	// process that still has requests in flight instead of queueing until
+	// it drains. The evicted model's in-flight callers are dropped and
+	// must retry. Default false preserves drain-then-swap behavior.
+	PreemptBusy bool `yaml:"preemptBusy"`
 }
 
 type RouterConfig struct {

@@ -2079,6 +2079,11 @@
                                 "fifo": {
                                     "type": "object",
                                     "properties": {
+                                        "preemptBusy": {
+                                            "type": "boolean",
+                                            "default": false,
+                                            "description": "When true, a request for another model evicts a busy model immediately instead of queueing until its in-flight requests drain. In-flight callers of the evicted model are dropped and must retry. Default false preserves drain-then-swap behavior."
+                                        },
                                         "priority": {
                                             "type": "object",
                                             "description": "Per-model priority. Keys are model IDs or aliases (each model at most once), values are integers (default 0). Higher values are serviced first.",

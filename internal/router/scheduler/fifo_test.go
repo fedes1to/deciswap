@@ -538,6 +538,25 @@ func TestFIFO_NoSwapWhileServing(t *testing.T) {
 	}
 }
 
+// TestFIFO_PreemptBusySwapsImmediately verifies that with PreemptBusy set, a
+// request for another model evicts a busy model without waiting for it to
+// drain: the swap starts while in-flight requests are still running.
+func TestFIFO_PreemptBusySwapsImmediately(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	s := NewFIFO("test", logmon.NewWriter(io.Discard),
+		&stubPlanner{evict: map[string][]string{"b": {"a"}}},
+		config.FifoConfig{PreemptBusy: true}, nil, eff)
+
+	s.OnRequest(req("a")) // fast path, inFlight[a]=1
+	s.OnRequest(req("a")) // fast path, inFlight[a]=2
+	s.OnRequest(req("b")) // would evict busy a -> preempt immediately
+	if eff.startsFor("b") != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1 with preemptBusy while a still serving", eff.startsFor("b"))
+	}
+}
+
 // TestFIFO_GrantServeFalseDoesNotLeakInFlight verifies that when a caller has
 // walked away (GrantServe returns false) the in-flight count is not bumped, so a
 // later evicting request is not blocked forever.

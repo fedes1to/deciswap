@@ -3,7 +3,7 @@ title: Routing capacity and request queues
 summary: Configure concurrencyLimit and globalConcurrencyLimit, and understand queued work while a model is loading or busy.
 category: guides
 tags: [routing, queue, capacity, concurrency, concurrency-limit, max-concurrent-requests, global-concurrency-limit, rate-limit]
-config_keys: [routing, models.*.concurrencyLimit, globalConcurrencyLimit]
+config_keys: [routing, routing.scheduler.settings.fifo.preemptBusy, models.*.concurrencyLimit, globalConcurrencyLimit]
 updated: 2026-11-04
 ---
 
@@ -20,6 +20,31 @@ may coexist, then set client timeouts high enough for the queue and load time.
 Inspect the Activity view and logs when latency grows. A queue that never drains
 usually means the command, proxy, or health check is wrong; see
 `guides/model-runtime/troubleshooting-model-wont-load`.
+
+## Preempting a busy model (`preemptBusy`)
+
+By default, a request for a different model cannot evict a model that still
+has requests in flight: it queues until that model's in-flight count reaches
+zero. With a client sending back-to-back long generations, the swap can wait
+a very long time.
+
+Set `routing.scheduler.settings.fifo.preemptBusy: true` to evict the busy
+model immediately instead:
+
+```yaml
+routing:
+  scheduler:
+    use: fifo
+    settings:
+      fifo:
+        preemptBusy: true   # default false: drain-then-swap
+```
+
+With it on, the swap stops the old model right away (still bounded by
+`swapTimeout` graceful stop before SIGKILL) and starts the new one. The old
+model's in-flight callers are dropped — their connections end mid-stream —
+and must retry. Only enable it when interrupting generations is acceptable,
+for example a single-user setup where the newest request should always win.
 
 ## Global concurrency limit
 

@@ -1076,6 +1076,15 @@ routing:
     use: fifo
     settings:
       fifo:
+        # preemptBusy: evict a busy model immediately when another model is
+        # requested, instead of queueing the new request until the old
+        # model's in-flight requests drain to zero
+        # - optional, default: false (drain-then-swap)
+        # - when true, in-flight callers of the evicted model are dropped
+        #   (their connections end) and must retry against the new model
+        # - the graceful stop still waits up to swapTimeout before SIGKILL
+        preemptBusy: false
+
         # priority: a dictionary of model ID or alias -> priority
         # - an alias applies to the model it resolves to; list each model once
         # - optional, default: empty dictionary
