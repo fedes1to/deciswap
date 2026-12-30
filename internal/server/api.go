@@ -30,6 +30,8 @@ type modelRecord struct {
 	ContextLength       int                    `json:"context_length,omitempty"`
 	ContextWindow       int                    `json:"context_window,omitempty"`
 	Reasoning           *modelReasoning        `json:"reasoning,omitempty"`
+	ReasoningLevels     []string               `json:"reasoning_levels,omitempty"`
+	ThinkingLevelMap    map[string]string      `json:"thinkingLevelMap,omitempty"`
 	ReasoningOptions    []modelReasoningOption `json:"reasoning_options,omitempty"`
 	Tags                []string               `json:"tags,omitempty"`
 	Meta                map[string]any         `json:"meta,omitempty"`
@@ -54,6 +56,20 @@ var cappedMetadataKeys = map[string]struct{}{
 type modelReasoning struct {
 	Mandatory        bool     `json:"mandatory"`
 	SupportedEfforts []string `json:"supported_efforts,omitempty"`
+}
+
+// renderReasoningCompatibility adds the flat OpenAI-compatible fields used by
+// clients that do not read OpenRouter's reasoning object.
+func renderReasoningCompatibility(supported bool, efforts []string) ([]string, map[string]string) {
+	if !supported || len(efforts) == 0 {
+		return nil, nil
+	}
+	levels := append([]string(nil), efforts...)
+	mapping := make(map[string]string, len(efforts))
+	for _, level := range efforts {
+		mapping[level] = level
+	}
+	return levels, mapping
 }
 
 // modelReasoningOption is one Vercel AI Gateway reasoning control. Only
@@ -297,6 +313,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		reasoningSupported, reasoningEfforts, reasoningMeta := renderReasoning(caps)
 		var anthropicReasoning map[string]any
 		rec.Reasoning, rec.ReasoningOptions, rec.Tags, anthropicReasoning = renderReasoningShapes(reasoningSupported, reasoningEfforts, false, false)
+		rec.ReasoningLevels, rec.ThinkingLevelMap = renderReasoningCompatibility(reasoningSupported, reasoningEfforts)
 		if len(anthropicReasoning) > 0 {
 			if rec.Capabilities == nil {
 				rec.Capabilities = make(map[string]any)
@@ -856,6 +873,15 @@ func normalizePeerReasoning(rec *modelRecord, record map[string]any) {
 		mandatoryKnown = true
 		efforts = append(efforts, rec.Reasoning.SupportedEfforts...)
 	}
+	efforts = append(efforts, rec.ReasoningLevels...)
+	for level, wire := range rec.ThinkingLevelMap {
+		supported = true
+		if wire != level {
+			efforts = append(efforts, wire)
+		} else {
+			efforts = append(efforts, level)
+		}
+	}
 	for _, opt := range rec.ReasoningOptions {
 		supported = true
 		if opt.Type == "effort" {
@@ -953,6 +979,7 @@ func normalizePeerReasoning(rec *modelRecord, record map[string]any) {
 	} else if len(rec.Reasoning.SupportedEfforts) == 0 && len(efforts) > 0 {
 		rec.Reasoning.SupportedEfforts = append([]string(nil), efforts...)
 	}
+	rec.ReasoningLevels, rec.ThinkingLevelMap = renderReasoningCompatibility(true, efforts)
 	if len(rec.ReasoningOptions) == 0 && len(options) > 0 {
 		rec.ReasoningOptions = options
 	}

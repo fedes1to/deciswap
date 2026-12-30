@@ -135,6 +135,8 @@ models:
 
 - OpenRouter's top-level `reasoning` object with `mandatory` and
   `supported_efforts`
+- OpenAI-compatible clients' flat `reasoning_levels` list and
+  `thinkingLevelMap` object, both derived from the same ordered levels
 - Vercel AI Gateway's `reasoning_options` (`{ "type": "effort", "values":
   [...] }` when levels are known) and `tags: ["reasoning"]`
 - Anthropic's `capabilities.effort` and `capabilities.thinking`

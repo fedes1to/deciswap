@@ -898,6 +898,19 @@ func TestServer_HandleListModels_Capabilities(t *testing.T) {
 			!stringSliceEqual(m.Reasoning.SupportedEfforts, []string{"low", "medium", "high"}) {
 			t.Errorf("openrouter reasoning = %+v", m.Reasoning)
 		}
+		if !stringSliceEqual(m.ReasoningLevels, []string{"low", "medium", "high"}) {
+			t.Errorf("reasoning_levels = %v", m.ReasoningLevels)
+		}
+		wantMap := map[string]string{"low": "low", "medium": "medium", "high": "high"}
+		if len(m.ThinkingLevelMap) != len(wantMap) {
+			t.Errorf("thinkingLevelMap = %v", m.ThinkingLevelMap)
+		} else {
+			for level, wire := range wantMap {
+				if m.ThinkingLevelMap[level] != wire {
+					t.Errorf("thinkingLevelMap[%s] = %q, want %q", level, m.ThinkingLevelMap[level], wire)
+				}
+			}
+		}
 		if len(m.ReasoningOptions) != 1 || m.ReasoningOptions[0].Type != "effort" ||
 			!stringSliceEqual(m.ReasoningOptions[0].Values, []string{"low", "medium", "high"}) {
 			t.Errorf("reasoning_options = %+v", m.ReasoningOptions)
@@ -916,6 +929,9 @@ func TestServer_HandleListModels_Capabilities(t *testing.T) {
 		}
 		if len(m.ReasoningOptions) != 0 {
 			t.Errorf("reasoning_options should be omitted without levels: %+v", m.ReasoningOptions)
+		}
+		if len(m.ReasoningLevels) != 0 || len(m.ThinkingLevelMap) != 0 {
+			t.Errorf("flat reasoning levels should be omitted without levels: %v %v", m.ReasoningLevels, m.ThinkingLevelMap)
 		}
 		if effort, ok := m.Capabilities["effort"].(map[string]any); !ok || effort["supported"] != false {
 			t.Errorf("anthropic effort capability = %v", m.Capabilities["effort"])

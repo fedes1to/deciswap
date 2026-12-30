@@ -188,6 +188,11 @@ peers:
 		require.NotNil(t, rec.Reasoning, tc.id)
 		assert.Equal(t, tc.mandatory, rec.Reasoning.Mandatory, tc.id)
 		assert.Equal(t, tc.want, rec.Reasoning.SupportedEfforts, tc.id)
+		assert.Equal(t, tc.want, rec.ReasoningLevels, tc.id)
+		assert.Len(t, rec.ThinkingLevelMap, len(tc.want), tc.id)
+		for _, level := range tc.want {
+			assert.Equal(t, level, rec.ThinkingLevelMap[level], tc.id)
+		}
 		assert.NotContains(t, rec.Capabilities, "reasoning", tc.id)
 		effort, ok := rec.Capabilities["effort"].(map[string]any)
 		require.True(t, ok, tc.id)
