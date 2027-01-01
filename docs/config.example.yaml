@@ -577,6 +577,16 @@ models:
     # - if not set, it will be omitted in the JSON model record
     description: "A thinking model from OpenAI"
 
+    # pricing: per-model token prices (per million tokens), exposed in the
+    # v1/models API response under `pricing`. Each value is a decimal string
+    # (a bare number also works). Both `prompt` and `completion` are required
+    # for a price to be reported; a missing cache price is omitted.
+    # pricing:
+    #   prompt: "0.5"
+    #   completion: "1.5"
+    #   cache_creation: "0.25"
+    #   cache_read: "0.1"
+
     # env: define an array of environment variables to inject into cmd's environment
     # - optional, default: empty array
     # - each value is a single string

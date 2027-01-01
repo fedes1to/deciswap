@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -277,6 +278,75 @@ type AsyncConfig struct {
 	Wait int `yaml:"wait"`
 }
 
+// ModelPricingConfig declares per-model token prices (per million tokens) as
+// decimal strings, exposed in /v1/models under `pricing`. It mirrors the shape
+// Maki's openai-compat parser reads: both Prompt and Completion are required
+// for a price to be reported, and a missing cache price is omitted.
+type ModelPricingConfig struct {
+	Prompt        string `yaml:"prompt" json:"prompt,omitempty"`
+	Completion    string `yaml:"completion" json:"completion,omitempty"`
+	CacheCreation string `yaml:"cache_creation" json:"cache_creation,omitempty"`
+	CacheRead     string `yaml:"cache_read" json:"cache_read,omitempty"`
+}
+
+// Empty reports whether no price is configured.
+func (p *ModelPricingConfig) Empty() bool {
+	return p == nil || (p.Prompt == "" && p.Completion == "" && p.CacheCreation == "" && p.CacheRead == "")
+}
+
+// UnmarshalYAML accepts each price as either a decimal string or a number and
+// normalizes it to a decimal string, so `prompt: 0.5` and `prompt: "0.5"` both
+// work.
+func (p *ModelPricingConfig) UnmarshalYAML(node *yaml.Node) error {
+	type raw struct {
+		Prompt        yaml.Node `yaml:"prompt"`
+		Completion    yaml.Node `yaml:"completion"`
+		CacheCreation yaml.Node `yaml:"cache_creation"`
+		CacheRead     yaml.Node `yaml:"cache_read"`
+	}
+	var r raw
+	if err := node.Decode(&r); err != nil {
+		return err
+	}
+	var err error
+	if p.Prompt, err = priceString(r.Prompt); err != nil {
+		return fmt.Errorf("pricing.prompt: %w", err)
+	}
+	if p.Completion, err = priceString(r.Completion); err != nil {
+		return fmt.Errorf("pricing.completion: %w", err)
+	}
+	if p.CacheCreation, err = priceString(r.CacheCreation); err != nil {
+		return fmt.Errorf("pricing.cache_creation: %w", err)
+	}
+	if p.CacheRead, err = priceString(r.CacheRead); err != nil {
+		return fmt.Errorf("pricing.cache_read: %w", err)
+	}
+	return nil
+}
+
+// priceString normalizes a YAML scalar to a decimal string.
+func priceString(node yaml.Node) (string, error) {
+	if node.Kind == 0 || node.Tag == "!!null" {
+		return "", nil
+	}
+	var v interface{}
+	if err := node.Decode(&v); err != nil {
+		return "", err
+	}
+	switch t := v.(type) {
+	case string:
+		return t, nil
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64), nil
+	case int:
+		return strconv.Itoa(t), nil
+	case int64:
+		return strconv.FormatInt(t, 10), nil
+	default:
+		return "", fmt.Errorf("expected a number or string, got %T", v)
+	}
+}
+
 type ModelConfig struct {
 	Cmd           string   `yaml:"cmd"`
 	CmdStop       string   `yaml:"cmdStop"`
@@ -335,6 +405,9 @@ type ModelConfig struct {
 
 	// Capabilities defines what modalities and features the model supports.
 	Capabilities ModelCapConfig `yaml:"capabilities"`
+
+	// Pricing declares per-model token prices, exposed in /v1/models.
+	Pricing *ModelPricingConfig `yaml:"pricing"`
 
 	// Copy of HealthCheckTimeout from global config
 	HealthCheckTimeout int `yaml:"healthCheckTimeout"`

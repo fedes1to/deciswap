@@ -800,3 +800,30 @@ func TestConfig_ModelAsyncWait(t *testing.T) {
 	_, err := load("    async:\n      wait: -1\n")
 	assert.ErrorContains(t, err, "invalid async.wait value -1")
 }
+
+func TestConfig_ModelPricing(t *testing.T) {
+	content := `
+models:
+  priced:
+    cmd: path/to/cmd --port ${PORT}
+    pricing:
+      prompt: "0.5"
+      completion: 1.5
+      cache_creation: "0.25"
+  unpriced:
+    cmd: path/to/cmd --port ${PORT}
+`
+	config, err := LoadConfigFromReader(strings.NewReader(content))
+	assert.NoError(t, err)
+
+	priced := config.Models["priced"]
+	if assert.NotNil(t, priced.Pricing) {
+		assert.Equal(t, "0.5", priced.Pricing.Prompt)
+		assert.Equal(t, "1.5", priced.Pricing.Completion)
+		assert.Equal(t, "0.25", priced.Pricing.CacheCreation)
+		assert.Equal(t, "", priced.Pricing.CacheRead)
+	}
+
+	unpriced := config.Models["unpriced"]
+	assert.Nil(t, unpriced.Pricing)
+}

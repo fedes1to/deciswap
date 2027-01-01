@@ -33,8 +33,11 @@ type modelRecord struct {
 	ReasoningLevels     []string               `json:"reasoning_levels,omitempty"`
 	ThinkingLevelMap    map[string]string      `json:"thinkingLevelMap,omitempty"`
 	ReasoningOptions    []modelReasoningOption `json:"reasoning_options,omitempty"`
-	Tags                []string               `json:"tags,omitempty"`
-	Meta                map[string]any         `json:"meta,omitempty"`
+	// Pricing is the per-model token price (per million tokens, as decimal
+	// strings), exposed to OpenAI-compatible clients.
+	Pricing *config.ModelPricingConfig `json:"pricing,omitempty"`
+	Tags    []string                   `json:"tags,omitempty"`
+	Meta    map[string]any             `json:"meta,omitempty"`
 	// Status is the lifecycle state of a process llama-swap manages. Peer
 	// models have none, so it is omitted for them.
 	Status map[string]any `json:"status,omitempty"`
@@ -389,7 +392,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			internalMetadata["upstream"] = string(upstream)
 		}
 		if listModel {
-			data = append(data, newRecord(id, mc.Name, mc.Description, mc.Metadata, caps, status, internalMetadata))
+			rec := newRecord(id, mc.Name, mc.Description, mc.Metadata, caps, status, internalMetadata)
+			rec.Pricing = mc.Pricing
+			data = append(data, rec)
 		}
 
 		for _, alias := range aliases {
@@ -397,7 +402,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			if upstream != hint.Unknown {
 				aliasMetadata["upstream"] = string(upstream)
 			}
-			data = append(data, newRecord(
+			rec := newRecord(
 				alias,
 				mc.Name,
 				mc.Description,
@@ -405,7 +410,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				caps,
 				status,
 				aliasMetadata,
-			))
+			)
+			rec.Pricing = mc.Pricing
+			data = append(data, rec)
 		}
 	}
 
